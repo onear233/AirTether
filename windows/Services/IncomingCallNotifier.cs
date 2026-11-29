@@ -65,9 +65,9 @@ public sealed class IncomingCallNotifier
 
         try
         {
-            string title = string.IsNullOrWhiteSpace(contactName) ? "手机来电" : SecurityElement.Escape(contactName);
-            string escapedNumber = SecurityElement.Escape(phoneNumber);
-            string escapedDevice = SecurityElement.Escape(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
+            string title = string.IsNullOrWhiteSpace(contactName) ? "手机来电" : EscapeXmlSafe(contactName);
+            string escapedNumber = EscapeXmlSafe(phoneNumber);
+            string escapedDevice = EscapeXmlSafe(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
             string avatarUri = new Uri(_avatarPath).AbsoluteUri;
 
             string xmlString = $"""
@@ -138,10 +138,10 @@ public sealed class IncomingCallNotifier
         EnsureRegistered();
         try
         {
-            string header = string.IsNullOrWhiteSpace(appName) ? "手机通知" : SecurityElement.Escape(appName);
-            string escTitle = SecurityElement.Escape(string.IsNullOrWhiteSpace(title) ? appName : title);
-            string escBody = SecurityElement.Escape(body);
-            string escDevice = SecurityElement.Escape(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
+            string header = string.IsNullOrWhiteSpace(appName) ? "手机通知" : EscapeXmlSafe(appName);
+            string escTitle = EscapeXmlSafe(string.IsNullOrWhiteSpace(title) ? appName : title);
+            string escBody = EscapeXmlSafe(body);
+            string escDevice = EscapeXmlSafe(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
 
             string xmlString = $"""
                 <toast>
@@ -185,9 +185,9 @@ public sealed class IncomingCallNotifier
         EnsureRegistered();
         try
         {
-            string escTitle = SecurityElement.Escape(title);
-            string escBody = SecurityElement.Escape(body);
-            string escDevice = SecurityElement.Escape(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
+            string escTitle = EscapeXmlSafe(title);
+            string escBody = EscapeXmlSafe(body);
+            string escDevice = EscapeXmlSafe(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
 
             string xmlString = $"""
                 <toast>
@@ -218,8 +218,8 @@ public sealed class IncomingCallNotifier
         {
             string escTitle = isUrl ? "收到手机网页链接（已复制）" : "已同步手机剪贴板";
             string preview = text.Length > 140 ? text[..140] + "..." : text;
-            string escBody = SecurityElement.Escape(preview);
-            string escDevice = SecurityElement.Escape(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
+            string escBody = EscapeXmlSafe(preview);
+            string escDevice = EscapeXmlSafe(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
 
             string actionsXml = isUrl
                 ? """<actions><action content="在浏览器中打开" arguments="action=open_url" activationType="foreground"/></actions>"""
@@ -268,8 +268,8 @@ public sealed class IncomingCallNotifier
         EnsureRegistered();
         try
         {
-            string escTitle = SecurityElement.Escape(title);
-            string escBody = SecurityElement.Escape(body);
+            string escTitle = EscapeXmlSafe(title);
+            string escBody = EscapeXmlSafe(body);
             string actionsXml = !string.IsNullOrWhiteSpace(folderToOpen)
                 ? """<actions><action content="打开保存文件夹" arguments="action=open_folder" activationType="foreground"/></actions>"""
                 : "";
@@ -318,6 +318,20 @@ public sealed class IncomingCallNotifier
         {
             _toastRegistered = EnsureStartMenuShortcut();
         }
+    }
+
+    private static string EscapeXmlSafe(string? input)
+    {
+        if (string.IsNullOrEmpty(input)) return "";
+        var sb = new System.Text.StringBuilder(input.Length);
+        foreach (char c in input)
+        {
+            if (c == '\t' || c == '\n' || c == '\r' || c >= 0x20)
+            {
+                sb.Append(c);
+            }
+        }
+        return SecurityElement.Escape(sb.ToString()) ?? "";
     }
 
     private static void EnsureDefaultAvatar(string path)

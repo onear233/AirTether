@@ -298,11 +298,21 @@ class FileTransferManager(
 
     private fun findPreferredLocalIp(preferHotspot: Boolean): String? {
         val candidates = mutableListOf<Pair<String, String>>()
+        val ignoredPrefixes = listOf("rmnet", "ccmni", "pdp", "tun", "ppp", "dummy", "v4-", "clat", "lo", "ims")
         runCatching {
             val ifaces = NetworkInterface.getNetworkInterfaces() ?: return null
             for (iface in ifaces) {
                 if (!iface.isUp || iface.isLoopback) continue
                 val ifaceName = iface.name.lowercase()
+                if (ignoredPrefixes.any { ifaceName.startsWith(it) }) continue
+                val isLanOrAp = ifaceName.contains("wlan") ||
+                    ifaceName.contains("ap") ||
+                    ifaceName.contains("swlan") ||
+                    ifaceName.contains("rndis") ||
+                    ifaceName.contains("eth") ||
+                    ifaceName.contains("ncm")
+                if (!isLanOrAp) continue
+
                 for (addr in iface.inetAddresses) {
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
@@ -316,7 +326,8 @@ class FileTransferManager(
         if (candidates.isEmpty()) return null
         if (preferHotspot) {
             candidates.firstOrNull { (name, ip) ->
-                name.contains("ap") || name.contains("softap") || name.contains("wlan2") || ip.startsWith("192.168.43.")
+                name.contains("ap") || name.contains("softap") || name.contains("wlan2") ||
+                    name.contains("swlan") || ip.startsWith("192.168.43.")
             }?.let { return it.second }
         }
         candidates.firstOrNull { (name, _) -> name.startsWith("wlan") }?.let { return it.second }

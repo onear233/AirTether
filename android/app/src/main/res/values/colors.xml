@@ -1,7 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="accent_blue">#0078D7</color>
-    <color name="status_green">#2E7D32</color>
-    <color name="status_red">#C62828</color>
-    <color name="status_amber">#EF6C00</color>
+    <color name="page_bg">#F3F6FA</color>
+    <color name="card_bg">#FFFFFF</color>
+    <color name="card_stroke">#140F172A</color>
+    <color name="hero_card_bg">#F8FBFF</color>
+    <color name="hero_card_stroke">#300F6CBD</color>
+    <color name="nav_bar_bg">#FFFFFF</color>
+
+    <color name="console_bg">#121821</color>
+    <color name="console_text">#D8E2EF</color>
+
+    <color name="text_primary">#0F172A</color>
+    <color name="text_secondary">#64748B</color>
+
+    <color name="accent_blue">#0F6CBD</color>
+    <color name="accent_blue_soft">#E6F1FC</color>
+
+    <color name="status_green">#0E8A48</color>
+    <color name="status_green_soft">#E4F7ED</color>
+
+    <color name="status_amber">#C96A08</color>
+    <color name="status_amber_soft">#FEF3E1</color>
+
+    <color name="status_red">#D12F2F</color>
+    <color name="status_red_soft">#FDECEC</color>
 </resources>

@@ -123,8 +123,8 @@ public sealed class FileTransferService : IDisposable
 
         // If phone hotspot is off and PC has no Wi-Fi IP, or auto-connect is enabled and hotspot is off:
         // Prefer existing Wi-Fi LAN IP if available; otherwise auto-open hotspot & connect PC!
-        string? localIp = FindPreferredLocalIp();
-        if (string.IsNullOrWhiteSpace(localIp) && !_client.CurrentStatus.HotspotEnabled)
+        var (localIp, hasWifiIp) = FindPreferredLocalIp();
+        if ((!hasWifiIp || string.IsNullOrWhiteSpace(localIp)) && !_client.CurrentStatus.HotspotEnabled)
         {
             StatusChanged?.Invoke("无网快传：正在开启手机热点并连接...");
             await _client.SendCommandAsync(BleCommand.HotspotOn).ConfigureAwait(false);
@@ -134,11 +134,15 @@ public sealed class FileTransferService : IDisposable
                 _wifiConnector.TriggerConnect(ssid);
             }
 
-            for (int i = 0; i < 10; i++)
+            for (int i = 0; i < 12; i++)
             {
                 await Task.Delay(1500).ConfigureAwait(false);
-                localIp = FindPreferredLocalIp();
-                if (!string.IsNullOrWhiteSpace(localIp)) break;
+                var (refreshedIp, refreshedWifi) = FindPreferredLocalIp();
+                if (refreshedWifi && !string.IsNullOrWhiteSpace(refreshedIp))
+                {
+                    localIp = refreshedIp;
+                    break;
+                }
             }
         }
 
@@ -271,7 +275,7 @@ public sealed class FileTransferService : IDisposable
         _activeListener = null;
     }
 
-    private static string? FindPreferredLocalIp()
+    private static (string? ip, bool isWifi) FindPreferredLocalIp()
     {
         var candidates = new List<(bool isWifi, string ip)>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
@@ -279,6 +283,11 @@ public sealed class FileTransferService : IDisposable
             if (ni.OperationalStatus != OperationalStatus.Up) continue;
             if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
                 ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                continue;
+
+            string desc = (ni.Description + " " + ni.Name).ToLowerInvariant();
+            if (desc.Contains("virtual") || desc.Contains("vmware") || desc.Contains("vbox") ||
+                desc.Contains("wsl") || desc.Contains("hyper-v"))
                 continue;
 
             bool isWifi = ni.NetworkInterfaceType == NetworkInterfaceType.Wireless80211;
@@ -293,9 +302,9 @@ public sealed class FileTransferService : IDisposable
                 }
             }
         }
-        if (candidates.Count == 0) return null;
+        if (candidates.Count == 0) return (null, false);
         var wifi = candidates.FirstOrDefault(c => c.isWifi);
-        return !string.IsNullOrEmpty(wifi.ip) ? wifi.ip : candidates[0].ip;
+        return !string.IsNullOrEmpty(wifi.ip) ? (wifi.ip, true) : (candidates[0].ip, false);
     }
 
     private static string SanitizeFileName(string name)

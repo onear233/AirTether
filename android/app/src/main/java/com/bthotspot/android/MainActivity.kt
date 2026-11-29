@@ -80,7 +80,11 @@ class MainActivity : AppCompatActivity() {
         applySystemBarInsets()
 
         hotspotController = HotspotController(this)
-        localMonitor = PhoneStateMonitor(this, hotspotController).also { it.start() }
+        localMonitor = PhoneStateMonitor(this, hotspotController).also {
+            if (!ServiceStateHolder.isRunning.value) {
+                it.start()
+            }
+        }
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
@@ -96,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateNotifMirrorUi()
+        updateBatteryOptButtonText()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -123,10 +128,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySystemBarInsets() {
         val density = resources.displayMetrics.density
-        val pad18 = (18 * density).toInt()
+        val pad20 = (20 * density).toInt()
+        val pad14 = (14 * density).toInt()
         val pad12 = (12 * density).toInt()
 
-        // Disable BottomNavigationView's default internal inset padding so we control it cleanly
         ViewCompat.setOnApplyWindowInsetsListener(binding.bottomNav) { v, insets ->
             val navInsets = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(0, 0, 0, navInsets.bottom)
@@ -138,7 +143,7 @@ class MainActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout()
             )
             view.setPadding(bars.left, 0, bars.right, 0)
-            binding.topHeaderBar.setPadding(pad18, bars.top + pad12, pad18, pad12)
+            binding.topHeaderBar.setPadding(pad20, bars.top + pad14, pad20, pad12)
             windowInsets
         }
     }
@@ -148,11 +153,11 @@ class MainActivity : AppCompatActivity() {
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
         localMonitor?.stop()
-        hotspotController.unbind()
+        // Never kill shared Shizuku daemon when Activity closes while BleHotspotService is running
+        hotspotController.unbind(killDaemon = !ServiceStateHolder.isRunning.value)
     }
 
     private fun setupUi() {
-        // Bottom Navigation Bar switching (3 Tabs: 控制台 / 运行日志 / 设置)
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
                 R.id.nav_home -> {
@@ -177,7 +182,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Mode toggle group (inside Settings tab)
         val initialBtnId = when (hotspotController.mode) {
             HotspotMode.AUTO -> R.id.btnModeAuto
             HotspotMode.SHIZUKU -> R.id.btnModeShizuku
@@ -224,6 +228,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnBatteryOptimization.setOnClickListener {
             openBatteryOptimizationSettings()
         }
+        updateBatteryOptButtonText()
 
         binding.btnToggleService.setOnClickListener {
             if (ServiceStateHolder.isRunning.value) {
@@ -272,7 +277,6 @@ class MainActivity : AppCompatActivity() {
             filePickerLauncher.launch(arrayOf("*/*"))
         }
 
-        // Notification mirror settings
         binding.swNotifMirror.isChecked = NotificationMirrorPrefs.isEnabled(this)
         binding.swNotifMirror.setOnCheckedChangeListener { _, isChecked ->
             NotificationMirrorPrefs.setEnabled(this, isChecked)
@@ -285,7 +289,6 @@ class MainActivity : AppCompatActivity() {
             showWhitelistPickerDialog()
         }
 
-        // Hotspot SSID configuration (inside Settings tab)
         binding.etManualSsid.setText(hotspotController.manualSsid)
         updateSsidInfoText()
 
@@ -308,6 +311,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun updateBatteryOptButtonText() {
+        val pm = getSystemService(PowerManager::class.java)
+        val ignored = pm != null && pm.isIgnoringBatteryOptimizations(packageName)
+        binding.btnBatteryOptimization.text = if (ignored) {
+            "电池优化已设为无限制（后台保活已开启）"
+        } else {
+            "电池优化设置（建议设为无限制防息屏断连）"
+        }
+    }
+
     private fun dispatchFileToPc(uri: Uri) {
         if (!ServiceStateHolder.isRunning.value || ServiceStateHolder.connectedCount.value <= 0) {
             Toast.makeText(this, "请先启动 BLE 服务并连接电脑后再发送文件", Toast.LENGTH_SHORT).show()
@@ -320,7 +333,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun handleIncomingShareIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_SEND) return
-        val type = intent.type ?: return
+        val type = intent.type
+        // Clear action immediately so configuration changes (e.g. rotation) don't replay the share
+        intent.action = null
+
+        if (type == null) return
         if (type == "text/plain") {
             val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return
             val isUrl = sharedText.startsWith("http://", true) || sharedText.startsWith("https://", true)
@@ -478,6 +495,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun observeState() {
+        // Avoid duplicate PhoneStateMonitor polling when foreground BLE service is running
+        lifecycleScope.launch {
+            ServiceStateHolder.isRunning.collect { running ->
+                if (running) {
+                    localMonitor?.stop()
+                } else {
+                    localMonitor?.start()
+                }
+            }
+        }
+
         lifecycleScope.launch {
             combine(
                 ServiceStateHolder.isRunning,
@@ -491,22 +519,30 @@ class MainActivity : AppCompatActivity() {
                     !running -> {
                         binding.tvBleState.text = "服务未启动 · 点击下方按钮开启广播"
                         binding.tvBleBadge.text = "已停止"
+                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_red)
                         binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
+                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_blue)
                     }
                     count > 0 -> {
                         binding.tvBleState.text = "正在协同 · 已连接 $count 台电脑"
                         binding.tvBleBadge.text = "已连接 ($count)"
+                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_green)
                         binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_green))
+                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_green)
                     }
                     adv -> {
                         binding.tvBleState.text = "BLE 广播中 · 等待电脑端连接"
                         binding.tvBleBadge.text = "广播中"
+                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_blue)
                         binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
+                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_blue)
                     }
                     else -> {
-                        binding.tvBleState.text = "服务运行中 (广播未就绪)"
+                        binding.tvBleState.text = "服务运行中 (广播恢复中)"
                         binding.tvBleBadge.text = "运行中"
+                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_amber)
                         binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_amber))
+                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_amber)
                     }
                 }
             }
@@ -522,18 +558,34 @@ class MainActivity : AppCompatActivity() {
                     st.hotspotEnabled -> "已开启"
                     else -> "已关闭"
                 }
+                binding.tvHotspotState.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (st.hotspotEnabled) R.color.status_green else R.color.text_primary
+                    )
+                )
                 binding.tvHotspotSsidSub.text =
                     if (st.ssid.isNotBlank()) "SSID: ${st.ssid}" else "SSID: 未设置（可在设置页填写）"
                 binding.tvNetTypeValue.text = st.networkType.label
                 binding.tvSignalValue.text = "${st.signalBars} / 4 格"
-                binding.tvBatteryValue.text =
-                    if (st.batteryPercent >= 0) "${st.batteryPercent}%" else "--%"
+                binding.progSignal.progress = st.signalBars.coerceIn(0, 4)
+
+                if (st.batteryPercent >= 0) {
+                    binding.tvBatteryValue.text = "${st.batteryPercent}%"
+                    binding.progBattery.progress = st.batteryPercent.coerceIn(0, 100)
+                    binding.tvBatteryLabel.text = if (st.isCharging) "手机电量 · 充电中" else "手机电量"
+                } else {
+                    binding.tvBatteryValue.text = "--%"
+                    binding.progBattery.progress = 0
+                    binding.tvBatteryLabel.text = "手机电量"
+                }
             }
         }
 
         lifecycleScope.launch {
             ServiceStateHolder.logs.collect { lines ->
-                binding.tvLogs.text = if (lines.isEmpty()) "暂无日志" else lines.joinToString("\n")
+                binding.tvLogCount.text = "${lines.size} 条"
+                binding.tvLogs.text = if (lines.isEmpty()) "暂无运行日志" else lines.joinToString("\n")
             }
         }
     }
@@ -596,31 +648,34 @@ class MainActivity : AppCompatActivity() {
         val isRootOk = rootAvailable == true
         val mode = hotspotController.mode
 
-        val (statusText, statusColorRes, privWarnText, showShizukuBtn) = when (mode) {
+        val (statusText, statusColorRes, pillBgRes, privWarnText, showShizukuBtn) = when (mode) {
             HotspotMode.SHIZUKU -> when {
-                shizukuGranted -> Quad("当前运行：Shizuku 已就绪", R.color.status_green, null, false)
-                shizukuRunning -> Quad("未就绪：Shizuku 待授权", R.color.status_amber, "当前为 Shizuku 模式，请点击右侧按钮完成授权", true)
-                else -> Quad("未就绪：Shizuku 未启动", R.color.status_red, "当前为 Shizuku 模式，请先启动 Shizuku 服务", false)
+                shizukuGranted -> Quint("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
+                shizukuRunning -> Quint("Shizuku 待授权", R.color.status_amber, R.drawable.bg_pill_amber, "当前为 Shizuku 模式，请点击右侧按钮完成授权", true)
+                else -> Quint("Shizuku 未启动", R.color.status_red, R.drawable.bg_pill_red, "当前为 Shizuku 模式，请先启动 Shizuku 服务", false)
             }
             HotspotMode.ROOT -> when (rootAvailable) {
-                null -> Quad("正在检测 Root...", R.color.status_amber, null, false)
-                true -> Quad("当前运行：Root 已就绪", R.color.status_green, null, false)
-                false -> Quad("未就绪：无 Root 权限", R.color.status_red, "当前为 Root 模式，但未检测到 Root 权限", false)
+                null -> Quint("检测 Root 中...", R.color.status_amber, R.drawable.bg_pill_amber, null, false)
+                true -> Quint("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
+                false -> Quint("无 Root 权限", R.color.status_red, R.drawable.bg_pill_red, "当前为 Root 模式，但未检测到 Root 权限", false)
             }
             HotspotMode.AUTO -> when {
-                shizukuGranted -> Quad("当前运行：Shizuku 已就绪", R.color.status_green, null, false)
-                isRootOk -> Quad("当前运行：Root 已就绪", R.color.status_green, null, false)
-                rootAvailable == null -> Quad("正在检测运行环境...", R.color.status_amber, null, false)
-                shizukuRunning -> Quad("未就绪：待授权 Shizuku", R.color.status_amber, "检测到 Shizuku 正在运行，请授权以启用热点控制", true)
-                else -> Quad("未就绪：缺少 Shizuku 或 Root", R.color.status_red, "请启动并授权 Shizuku（或授予 Root 权限）以控制热点", false)
+                shizukuGranted -> Quint("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
+                isRootOk -> Quint("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
+                rootAvailable == null -> Quint("检测环境中...", R.color.status_amber, R.drawable.bg_pill_amber, null, false)
+                shizukuRunning -> Quint("待授权 Shizuku", R.color.status_amber, R.drawable.bg_pill_amber, "检测到 Shizuku 正在运行，请授权以启用热点控制", true)
+                else -> Quint("未就绪", R.color.status_red, R.drawable.bg_pill_red, "请启动并授权 Shizuku（或授予 Root 权限）以控制热点", false)
             }
         }
 
         val color = ContextCompat.getColor(this, statusColorRes)
         binding.tvActiveModeStatus.text = statusText
         binding.tvActiveModeStatus.setTextColor(color)
+        binding.tvActiveModeStatus.setBackgroundResource(pillBgRes)
+
         binding.tvSettingsModeStatus.text = statusText
         binding.tvSettingsModeStatus.setTextColor(color)
+        binding.tvSettingsModeStatus.setBackgroundResource(pillBgRes)
 
         val hasPrivWarning = privWarnText != null
         binding.layoutPrivWarning.visibility = if (hasPrivWarning) View.VISIBLE else View.GONE
@@ -633,5 +688,11 @@ class MainActivity : AppCompatActivity() {
             if (hasMissingPerms || hasPrivWarning) View.VISIBLE else View.GONE
     }
 
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+    private data class Quint<A, B, C, D, E>(
+        val first: A,
+        val second: B,
+        val third: C,
+        val fourth: D,
+        val fifth: E
+    )
 }

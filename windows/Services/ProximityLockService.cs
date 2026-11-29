@@ -31,6 +31,7 @@ public sealed class ProximityLockService : IDisposable
         _client = client;
         _settings = settings;
         _client.StateChanged += OnClientStateChanged;
+        _client.TargetRssiObserved += OnClientRssiObserved;
         _timer = new System.Threading.Timer(OnTick, null, 2000, 2000);
         UpdatePassiveWatcherState();
     }
@@ -61,7 +62,8 @@ public sealed class ProximityLockService : IDisposable
         if (_disposed) return;
 
         bool shouldWatch = _settings.EnableProximityLock &&
-            (_client.ConnectionState == BleConnectionState.Connected || _armed);
+            _client.ConnectionState == BleConnectionState.Connected &&
+            !_client.IsScanning;
 
         if (shouldWatch && _passiveWatcher is null)
         {
@@ -104,19 +106,29 @@ public sealed class ProximityLockService : IDisposable
         }
     }
 
+    private void OnClientRssiObserved(ulong addr, string name, short rssi)
+    {
+        CheckAndRecordRssi(addr, name, rssi);
+    }
+
     private void OnPassiveAdvertisement(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
     {
+        CheckAndRecordRssi(args.BluetoothAddress, args.Advertisement.LocalName, args.RawSignalStrengthInDBm);
+    }
+
+    private void CheckAndRecordRssi(ulong address, string? localName, short rssi)
+    {
         bool matchesAddress = _client.ConnectedDeviceAddress.HasValue &&
-            args.BluetoothAddress == _client.ConnectedDeviceAddress.Value;
+            address == _client.ConnectedDeviceAddress.Value;
         bool matchesLast = _settings.LastDeviceAddress.HasValue &&
-            args.BluetoothAddress == _settings.LastDeviceAddress.Value;
+            address == _settings.LastDeviceAddress.Value;
         bool matchesName = !string.IsNullOrWhiteSpace(_client.ConnectedDeviceName) &&
-            !string.IsNullOrWhiteSpace(args.Advertisement.LocalName) &&
-            string.Equals(args.Advertisement.LocalName, _client.ConnectedDeviceName, StringComparison.OrdinalIgnoreCase);
+            !string.IsNullOrWhiteSpace(localName) &&
+            string.Equals(localName, _client.ConnectedDeviceName, StringComparison.OrdinalIgnoreCase);
 
         if (matchesAddress || matchesLast || matchesName)
         {
-            _latestRssi = args.RawSignalStrengthInDBm;
+            _latestRssi = rssi;
             _latestRssiUtc = DateTime.UtcNow;
         }
     }
@@ -139,7 +151,7 @@ public sealed class ProximityLockService : IDisposable
         int threshold = Math.Clamp(_settings.ProximityRssiThreshold, -95, -55);
         int delaySec = Math.Clamp(_settings.ProximityLockDelaySeconds, 5, 60);
 
-        bool awayByDisconnect = _client.ConnectionState == BleConnectionState.Disconnected;
+        bool awayByDisconnect = _client.ConnectionState != BleConnectionState.Connected;
         bool hasFreshRssi = _latestRssi.HasValue && (DateTime.UtcNow - _latestRssiUtc).TotalSeconds <= 8;
         bool awayByWeakRssi = hasFreshRssi && _latestRssi!.Value < threshold;
 
@@ -147,7 +159,8 @@ public sealed class ProximityLockService : IDisposable
         {
             _outOfRangeSinceUtc ??= DateTime.UtcNow;
             double elapsed = (DateTime.UtcNow - _outOfRangeSinceUtc.Value).TotalSeconds;
-            if (elapsed >= delaySec)
+            int requiredSec = awayByDisconnect && !awayByWeakRssi ? Math.Max(delaySec, 15) : delaySec;
+            if (elapsed >= requiredSec)
             {
                 _armed = false;
                 _outOfRangeSinceUtc = null;
@@ -166,6 +179,7 @@ public sealed class ProximityLockService : IDisposable
         if (_disposed) return;
         _disposed = true;
         _client.StateChanged -= OnClientStateChanged;
+        _client.TargetRssiObserved -= OnClientRssiObserved;
         _timer.Dispose();
         StopPassiveWatcher();
     }

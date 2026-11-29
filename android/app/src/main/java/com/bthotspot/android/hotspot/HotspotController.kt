@@ -13,6 +13,8 @@ import android.telecom.TelecomManager
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.lsposed.hiddenapibypass.HiddenApiBypass
@@ -36,6 +38,8 @@ class HotspotController(private val context: Context) {
     private val prefs = context.getSharedPreferences("bt_hotspot_prefs", Context.MODE_PRIVATE)
     private val appContext = context.applicationContext
 
+    private val shizukuBindMutex = Mutex()
+
     @Volatile
     private var shizukuService: IHotspotUserService? = null
     @Volatile
@@ -45,10 +49,10 @@ class HotspotController(private val context: Context) {
         Shizuku.UserServiceArgs(
             ComponentName(appContext.packageName, ShizukuHotspotUserService::class.java.name)
         )
-            .daemon(false)
+            .daemon(true)
             .processNameSuffix("hotspot_service")
             .debuggable(false)
-            .version(1)
+            .version(2)
     }
 
     private val serviceConnection = object : ServiceConnection {
@@ -266,9 +270,9 @@ class HotspotController(private val context: Context) {
             }
         }
 
-    private suspend fun getOrBindShizukuService(): IHotspotUserService? {
+    private suspend fun getOrBindShizukuService(): IHotspotUserService? = shizukuBindMutex.withLock {
         shizukuService?.let { existing ->
-            if (existing.asBinder().pingBinder()) return existing
+            if (existing.asBinder().pingBinder()) return@withLock existing
             shizukuService = null
         }
 
@@ -278,7 +282,7 @@ class HotspotController(private val context: Context) {
             runCatching { Shizuku.bindUserService(userServiceArgs, serviceConnection) }
                 .onFailure { deferred.complete(null) }
         }
-        return withTimeoutOrNull(5000) { deferred.await() }
+        withTimeoutOrNull(5000) { deferred.await() }
     }
 
     private suspend fun executeViaRoot(enabled: Boolean): TetheringHelper.Result =
@@ -361,10 +365,10 @@ class HotspotController(private val context: Context) {
         if (muted) TetheringHelper.Result(true) else TetheringHelper.Result(false, "来电静音失败")
     }
 
-    fun unbind() {
+    fun unbind(killDaemon: Boolean = false) {
         runCatching {
             if (isShizukuAvailable()) {
-                Shizuku.unbindUserService(userServiceArgs, serviceConnection, true)
+                Shizuku.unbindUserService(userServiceArgs, serviceConnection, killDaemon)
             }
         }
         shizukuService = null

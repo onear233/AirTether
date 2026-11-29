@@ -149,7 +149,7 @@ class BleFrameCodec {
         var receivedCount = 0
     }
 
-    private val pending = ConcurrentHashMap<Int, PendingMessage>()
+    private val pending = ConcurrentHashMap<String, PendingMessage>()
 
     fun encode(json: String, maxChunkSize: Int = 20): List<ByteArray> {
         val payload = json.toByteArray(Charsets.UTF_8)
@@ -174,7 +174,7 @@ class BleFrameCodec {
         return chunks
     }
 
-    fun feedChunk(packet: ByteArray?): String? {
+    fun feedChunk(packet: ByteArray?, sourceKey: String = "default"): String? {
         if (packet == null || packet.size < 3) return null
         val msgId = packet[0].toInt() and 0xFF
         val index = packet[1].toInt() and 0xFF
@@ -190,10 +190,11 @@ class BleFrameCodec {
         val now = System.currentTimeMillis()
         pending.entries.removeIf { now - it.value.createdAtMs > 15_000 }
 
-        val entry = pending.computeIfAbsent(msgId) { PendingMessage(total) }
+        val key = "$sourceKey:$msgId"
+        val entry = pending.computeIfAbsent(key) { PendingMessage(total) }
         synchronized(entry) {
             if (entry.totalChunks != total) {
-                pending.remove(msgId)
+                pending.remove(key)
                 return null
             }
             if (entry.parts[index] == null) {
@@ -201,7 +202,7 @@ class BleFrameCodec {
                 entry.receivedCount++
             }
             if (entry.receivedCount == total) {
-                pending.remove(msgId)
+                pending.remove(key)
                 val totalBytes = entry.parts.sumOf { it?.size ?: 0 }
                 val merged = ByteArray(totalBytes)
                 var offset = 0

@@ -42,13 +42,18 @@ import com.bthotspot.android.notification.AirTetherNotificationListener
 import com.bthotspot.android.protocol.BleFrameCodec
 import com.bthotspot.android.protocol.BleProtocol
 import com.bthotspot.android.transfer.FileTransferManager
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -108,6 +113,10 @@ class BleHotspotService : Service() {
     private val subscribedCallDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val subscribedEventDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val deviceMtu = ConcurrentHashMap<String, Int>()
+
+    private val gattNotifyMutex = Mutex()
+    private val pendingNotifyAck = ConcurrentHashMap<String, CompletableDeferred<Int>>()
+    private var advDowngradeJob: Job? = null
 
     private var isAdvertisingStarted = false
     private var isServiceInitialized = false
@@ -187,7 +196,7 @@ class BleHotspotService : Service() {
         unregisterBluetoothStateReceiver()
         stopBleServerAndAdvertising()
         phoneStateMonitor.stop()
-        hotspotController.unbind()
+        hotspotController.unbind(killDaemon = true)
         isServiceInitialized = false
         lastNotifiedStatus = null
         ServiceStateHolder.setRunning(false)
@@ -432,18 +441,25 @@ class BleHotspotService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun startAdvertisingInternal() {
+    private fun startAdvertisingInternal(fastReconnect: Boolean = true) {
         val adv = advertiser ?: bluetoothAdapter?.bluetoothLeAdvertiser ?: return
         advertiser = adv
         if (bluetoothAdapter?.isEnabled != true) return
 
+        advDowngradeJob?.cancel()
         if (isAdvertisingStarted) {
             runCatching { adv.stopAdvertising(advertiseCallback) }
             isAdvertisingStarted = false
         }
 
+        val mode = if (fastReconnect) {
+            AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+        } else {
+            AdvertiseSettings.ADVERTISE_MODE_BALANCED
+        }
+
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+            .setAdvertiseMode(mode)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_HIGH)
             .setConnectable(true)
             .setTimeout(0)
@@ -464,19 +480,30 @@ class BleHotspotService : Service() {
         }.onFailure {
             ServiceStateHolder.addLog("重启 BLE 广播异常: ${it.message}")
         }
+
+        if (fastReconnect) {
+            advDowngradeJob = serviceScope.launch {
+                delay(45_000)
+                if (isServiceInitialized && connectedDevices.isEmpty() && bluetoothAdapter?.isEnabled == true) {
+                    startAdvertisingInternal(fastReconnect = false)
+                }
+            }
+        }
     }
 
     private fun scheduleRestartAdvertising() {
         serviceScope.launch {
-            delay(350)
+            delay(250)
             if (isServiceInitialized && bluetoothAdapter?.isEnabled == true) {
-                startAdvertisingInternal()
+                startAdvertisingInternal(fastReconnect = true)
             }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun stopBleServerAndAdvertising() {
+        advDowngradeJob?.cancel()
+        advDowngradeJob = null
         if (isAdvertisingStarted) {
             runCatching { advertiser?.stopAdvertising(advertiseCallback) }
             isAdvertisingStarted = false
@@ -488,66 +515,89 @@ class BleHotspotService : Service() {
         subscribedCallDevices.clear()
         subscribedEventDevices.clear()
         deviceMtu.clear()
+        pendingNotifyAck.values.forEach { it.complete(BluetoothGatt.GATT_FAILURE) }
+        pendingNotifyAck.clear()
     }
 
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             ServiceStateHolder.setAdvertising(true)
-            ServiceStateHolder.addLog("BLE 广播已开启，等待电脑扫描连接")
             refreshNotificationText()
         }
 
         override fun onStartFailure(errorCode: Int) {
+            if (errorCode == ADVERTISE_FAILED_ALREADY_STARTED) {
+                isAdvertisingStarted = true
+                ServiceStateHolder.setAdvertising(true)
+                return
+            }
+            isAdvertisingStarted = false
             ServiceStateHolder.setAdvertising(false)
             ServiceStateHolder.addLog("BLE 广播启动失败: errorCode=$errorCode")
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun notifyAllSubscribed(status: BleProtocol.HotspotStatus) {
         val server = gattServer ?: return
         val char = statusCharacteristic ?: return
         if (subscribedDevices.isEmpty()) return
 
-        for ((address, device) in subscribedDevices) {
-            val mtu = deviceMtu[address] ?: 23
-            val maxPayload = (mtu - 3).coerceAtLeast(20)
-            val payload = BleProtocol.encodeStatus(status, maxPayload)
-            notifyDevice(server, device, char, payload)
+        serviceScope.launch(Dispatchers.IO) {
+            for ((address, device) in subscribedDevices) {
+                val mtu = deviceMtu[address] ?: 23
+                val maxPayload = (mtu - 3).coerceAtLeast(20)
+                val payload = BleProtocol.encodeStatus(status, maxPayload)
+                notifyDeviceSerialized(server, device, char, payload)
+            }
         }
     }
 
-    @SuppressLint("MissingPermission")
     private fun notifyAllCallSubscribed(callInfo: BleProtocol.CallInfo) {
         val server = gattServer ?: return
         val char = callCharacteristic ?: return
         if (subscribedCallDevices.isEmpty()) return
 
-        for ((address, device) in subscribedCallDevices) {
-            val mtu = deviceMtu[address] ?: 23
-            val maxPayload = (mtu - 3).coerceAtLeast(20)
-            val payload = BleProtocol.encodeCallInfo(callInfo, maxPayload)
-            notifyDevice(server, device, char, payload)
+        serviceScope.launch(Dispatchers.IO) {
+            for ((address, device) in subscribedCallDevices) {
+                val mtu = deviceMtu[address] ?: 23
+                val maxPayload = (mtu - 3).coerceAtLeast(20)
+                val payload = BleProtocol.encodeCallInfo(callInfo, maxPayload)
+                notifyDeviceSerialized(server, device, char, payload)
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun notifyDevice(
+    private suspend fun notifyDeviceSerialized(
         server: BluetoothGattServer,
         device: BluetoothDevice,
         characteristic: BluetoothGattCharacteristic,
         payload: ByteArray
-    ) {
-        runCatching {
+    ): Boolean = gattNotifyMutex.withLock {
+        if (!connectedDevices.containsKey(device.address)) return@withLock false
+        val ack = CompletableDeferred<Int>()
+        pendingNotifyAck[device.address] = ack
+
+        val initiated = runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                server.notifyCharacteristicChanged(device, characteristic, false, payload)
+                server.notifyCharacteristicChanged(device, characteristic, false, payload) ==
+                    android.bluetooth.BluetoothStatusCodes.SUCCESS
             } else {
                 @Suppress("DEPRECATION")
                 characteristic.value = payload
                 @Suppress("DEPRECATION")
                 server.notifyCharacteristicChanged(device, characteristic, false)
             }
+        }.getOrDefault(false)
+
+        if (!initiated) {
+            pendingNotifyAck.remove(device.address, ack)
+            return@withLock false
         }
+
+        val status = withTimeoutOrNull(1200) { ack.await() }
+        pendingNotifyAck.remove(device.address, ack)
+        status == BluetoothGatt.GATT_SUCCESS
     }
 
     private val gattServerCallback = object : BluetoothGattServerCallback() {
@@ -566,11 +616,16 @@ class BleHotspotService : Service() {
                 subscribedCallDevices.remove(addr)
                 subscribedEventDevices.remove(addr)
                 deviceMtu.remove(addr)
+                pendingNotifyAck.remove(addr)?.complete(BluetoothGatt.GATT_FAILURE)
                 ServiceStateHolder.setConnectedCount(connectedDevices.size)
-                ServiceStateHolder.addLog("电脑已断开: $name ($addr)，重新开启广播")
+                ServiceStateHolder.addLog("电脑已断开: $name ($addr, status=$status)，快速恢复广播")
                 refreshNotificationText()
                 scheduleRestartAdvertising()
             }
+        }
+
+        override fun onNotificationSent(device: BluetoothDevice, status: Int) {
+            pendingNotifyAck.remove(device.address)?.complete(status)
         }
 
         override fun onMtuChanged(device: BluetoothDevice, mtu: Int) {
@@ -667,19 +722,21 @@ class BleHotspotService : Service() {
                     val server = gattServer
                     val mtu = deviceMtu[device.address] ?: 23
                     val maxPayload = (mtu - 3).coerceAtLeast(20)
-                    when (charUuid) {
-                        BleProtocol.CALL_CHAR_UUID -> {
-                            val char = callCharacteristic
-                            if (char != null && server != null) {
-                                val payload = BleProtocol.encodeCallInfo(phoneStateMonitor.callInfo.value, maxPayload)
-                                notifyDevice(server, device, char, payload)
+                    serviceScope.launch(Dispatchers.IO) {
+                        when (charUuid) {
+                            BleProtocol.CALL_CHAR_UUID -> {
+                                val char = callCharacteristic
+                                if (char != null && server != null) {
+                                    val payload = BleProtocol.encodeCallInfo(phoneStateMonitor.callInfo.value, maxPayload)
+                                    notifyDeviceSerialized(server, device, char, payload)
+                                }
                             }
-                        }
-                        BleProtocol.STATUS_CHAR_UUID -> {
-                            val char = statusCharacteristic
-                            if (char != null && server != null) {
-                                val payload = BleProtocol.encodeStatus(phoneStateMonitor.status.value, maxPayload)
-                                notifyDevice(server, device, char, payload)
+                            BleProtocol.STATUS_CHAR_UUID -> {
+                                val char = statusCharacteristic
+                                if (char != null && server != null) {
+                                    val payload = BleProtocol.encodeStatus(phoneStateMonitor.status.value, maxPayload)
+                                    notifyDeviceSerialized(server, device, char, payload)
+                                }
                             }
                         }
                     }
@@ -715,7 +772,7 @@ class BleHotspotService : Service() {
                     if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                     }
-                    val fullJson = frameCodec.feedChunk(value)
+                    val fullJson = frameCodec.feedChunk(value, device.address)
                     if (fullJson != null) {
                         handleIncomingEventJson(fullJson, device.address)
                     }
@@ -776,7 +833,6 @@ class BleHotspotService : Service() {
         }
     }
 
-    @SuppressLint("MissingPermission")
     fun sendEventJsonToPc(json: String) {
         val server = gattServer ?: return
         val char = eventUpCharacteristic ?: return
@@ -788,8 +844,8 @@ class BleHotspotService : Service() {
                 val maxChunk = (mtu - 3).coerceIn(20, 200)
                 val chunks = frameCodec.encode(json, maxChunk)
                 for (chunk in chunks) {
-                    notifyDevice(server, device, char, chunk)
-                    if (chunks.size > 1) delay(28)
+                    val ok = notifyDeviceSerialized(server, device, char, chunk)
+                    if (!ok) break
                 }
             }
         }

@@ -3,132 +3,115 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
-using System.Windows.Forms;
+using System.Windows.Media.Imaging;
 using AirTether.Models;
+using Microsoft.Win32;
 
 namespace AirTether.Tray;
 
 public static class TrayIconRenderer
 {
-    // Windows 8.1 authentic signal icon style:
-    // 5 ascending vertical bars on a 16x16 base pixel grid (outer width = 4px sharing 1px borders -> 16px total),
-    // white interior fill + semi-transparent dark 1px outline, plus Win8.1 red 'x' badge at bottom-right.
-    public static Icon RenderSignalIcon(BleConnectionState connectionState, HotspotStatus status)
+    private const string PersonalizeKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+
+    public static bool IsTaskbarLightTheme() => ReadPersonalizeBool("SystemUsesLightTheme");
+
+    public static bool IsAppLightTheme() => ReadPersonalizeBool("AppsUseLightTheme");
+
+    private static bool ReadPersonalizeBool(string valueName)
     {
-        bool connected = connectionState == BleConnectionState.Connected;
-        // Map Android's 0..4 bars cleanly onto Windows 8.1's 5 bars
-        int activeBars = connected
-            ? Math.Clamp(status.SignalBars, 0, 4) switch
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(PersonalizeKeyPath);
+            if (key?.GetValue(valueName) is int raw)
             {
-                0 => 0,
-                1 => 1,
-                2 => 3,
-                3 => 4,
-                _ => 5
-            }
-            : 0;
-        bool showCross = !connected || !status.HotspotEnabled;
-
-        return CreateIconFromBitmaps(
-            RenderWin81SignalBitmap(activeBars, showCross, 1),
-            RenderWin81SignalBitmap(activeBars, showCross, 2));
-    }
-
-    private static Bitmap RenderWin81SignalBitmap(int activeBars, bool showCross, int scale)
-    {
-        int size = 16 * scale;
-        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
-        using var g = Graphics.FromImage(bmp);
-        g.SmoothingMode = SmoothingMode.None;
-        g.InterpolationMode = InterpolationMode.NearestNeighbor;
-        g.PixelOffsetMode = PixelOffsetMode.None;
-        g.CompositingMode = CompositingMode.SourceCopy;
-        g.Clear(Color.Transparent);
-
-        // Authentic Win8.1 translucent dark outline (matches 捕获.PNG ~55% black blend over taskbar)
-        using var activeBorderBrush = new SolidBrush(Color.FromArgb(165, 0, 0, 0));
-        using var inactiveBorderBrush = new SolidBrush(Color.FromArgb(135, 0, 0, 0));
-        using var activeFillBrush = new SolidBrush(Color.White);
-        using var inactiveFillBrush = new SolidBrush(Color.FromArgb(55, 255, 255, 255));
-
-        // 5 bars matching the exact 16x16 Win8.1 pixel grid:
-        // x = i*3 (0,3,6,9,12), outer width = 4 (shared 1px border between bars -> total 16px)
-        // inner height = (i+1)*2 (2,4,6,8,10), baseline bottom border at y = 14
-        for (int i = 0; i < 5; i++)
-        {
-            bool isLit = i < activeBars;
-            int innerH = (i + 1) * 2;
-            int outerH = innerH + 2;
-            int outerX = i * 3;
-            int outerY = 15 - outerH; // bottom pixel row is y=14
-
-            // Draw outer border rectangle first
-            g.FillRectangle(
-                isLit ? activeBorderBrush : inactiveBorderBrush,
-                outerX * scale,
-                outerY * scale,
-                4 * scale,
-                outerH * scale);
-        }
-
-        // Draw crisp inner bar fills on top so shared borders stay intact
-        for (int i = 0; i < 5; i++)
-        {
-            bool isLit = i < activeBars;
-            int innerH = (i + 1) * 2;
-            int innerX = i * 3 + 1;
-            int innerY = 14 - innerH;
-
-            g.FillRectangle(
-                isLit ? activeFillBrush : inactiveFillBrush,
-                innerX * scale,
-                innerY * scale,
-                2 * scale,
-                innerH * scale);
-        }
-
-        // Windows 8.1 style crisp red '×' square badge at bottom-right (x=9..15, y=9..15 on 16x16 grid)
-        if (showCross)
-        {
-            using var badgeBorder = new SolidBrush(Color.FromArgb(245, 0x9E, 0x13, 0x19));
-            using var badgeFill = new SolidBrush(Color.FromArgb(255, 0xE8, 0x11, 0x23));
-            using var whiteBrush = new SolidBrush(Color.White);
-
-            // 7x7 badge with 1px dark-red border (clipped corners for classic Win8.1 crisp feel)
-            int bx = 9;
-            int by = 9;
-            g.FillRectangle(badgeBorder, bx * scale, by * scale, 7 * scale, 7 * scale);
-            g.FillRectangle(badgeFill, (bx + 1) * scale, (by + 1) * scale, 5 * scale, 5 * scale);
-
-            // Crisp 3x3 pixel '×' centered inside the 5x5 red fill: (11,11)..(13,13)
-            int[] px = [11, 13, 12, 11, 13];
-            int[] py = [11, 11, 12, 13, 13];
-            for (int k = 0; k < px.Length; k++)
-            {
-                g.FillRectangle(whiteBrush, px[k] * scale, py[k] * scale, scale, scale);
+                return raw == 1;
             }
         }
-
-        return bmp;
+        catch
+        {
+            // Fallback to dark theme when registry is inaccessible
+        }
+        return false;
     }
 
-    public static Icon RenderNetworkTextIcon(
+    public static BitmapSource RenderSignalIcon(
         BleConnectionState connectionState,
         HotspotStatus status,
-        string? customText)
+        bool isLightTaskbar)
     {
-        return CreateIconFromBitmaps(
-            RenderWin81TextBitmap(connectionState, status, customText, 16),
-            RenderWin81TextBitmap(connectionState, status, customText, 32));
+        bool connected = connectionState == BleConnectionState.Connected;
+        int activeBars = connected ? Math.Clamp(status.SignalBars, 0, 4) : 0;
+        bool showCross = !connected || !status.HotspotEnabled;
+
+        const int size = 32;
+        using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        using var g = Graphics.FromImage(bmp);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        g.Clear(Color.Transparent);
+
+        Color activeColor = isLightTaskbar ? Color.FromArgb(245, 0x1A, 0x1A, 0x1A) : Color.White;
+        Color inactiveColor = isLightTaskbar
+            ? Color.FromArgb(72, 0x1A, 0x1A, 0x1A)
+            : Color.FromArgb(85, 255, 255, 255);
+
+        using var activeBrush = new SolidBrush(activeColor);
+        using var inactiveBrush = new SolidBrush(inactiveColor);
+
+        // 4 Windows 11-style rounded pill bars on a 32x32 canvas
+        float barWidth = 4.6f;
+        float gap = 2.6f;
+        float startX = 2.5f;
+        float baselineY = 27.5f;
+        float[] heights = [7f, 12f, 17.5f, 23f];
+
+        for (int i = 0; i < 4; i++)
+        {
+            float x = startX + i * (barWidth + gap);
+            float h = heights[i];
+            float y = baselineY - h;
+            using var path = CreateRoundedRectPath(new RectangleF(x, y, barWidth, h), barWidth / 2f);
+            g.FillPath(i < activeBars ? activeBrush : inactiveBrush, path);
+        }
+
+        if (showCross)
+        {
+            float badgeSize = 13.5f;
+            float bx = size - badgeSize - 1f;
+            float by = size - badgeSize - 1f;
+
+            // Subtle cutout ring around badge for crisp separation on light & dark taskbars
+            Color ringColor = isLightTaskbar
+                ? Color.FromArgb(220, 243, 243, 243)
+                : Color.FromArgb(220, 0x20, 0x20, 0x20);
+            using var ringBrush = new SolidBrush(ringColor);
+            g.FillEllipse(ringBrush, bx - 1.5f, by - 1.5f, badgeSize + 3f, badgeSize + 3f);
+
+            using var badgeBrush = new SolidBrush(Color.FromArgb(255, 0xE8, 0x11, 0x23));
+            g.FillEllipse(badgeBrush, bx, by, badgeSize, badgeSize);
+
+            using var crossPen = new Pen(Color.White, 1.9f)
+            {
+                StartCap = LineCap.Round,
+                EndCap = LineCap.Round
+            };
+            float inset = 3.8f;
+            g.DrawLine(crossPen, bx + inset, by + inset, bx + badgeSize - inset, by + badgeSize - inset);
+            g.DrawLine(crossPen, bx + badgeSize - inset, by + inset, bx + inset, by + badgeSize - inset);
+        }
+
+        return ConvertToFrozenBitmapSource(bmp);
     }
 
-    private static Bitmap RenderWin81TextBitmap(
+    public static BitmapSource RenderNetworkTextIcon(
         BleConnectionState connectionState,
         HotspotStatus status,
         string? customText,
-        int size)
+        bool isLightTaskbar)
     {
-        var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
+        const int size = 32;
+        using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
         using var g = Graphics.FromImage(bmp);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
@@ -142,115 +125,91 @@ public static class TrayIconRenderer
         if (hasCustom)
         {
             text = customText!.Trim();
-            fgColor = Color.White;
+            fgColor = isLightTaskbar ? Color.FromArgb(245, 0x1A, 0x1A, 0x1A) : Color.White;
         }
         else if (!connected)
         {
             text = "--";
-            fgColor = Color.FromArgb(180, 255, 255, 255);
+            fgColor = isLightTaskbar
+                ? Color.FromArgb(145, 0x1A, 0x1A, 0x1A)
+                : Color.FromArgb(170, 255, 255, 255);
         }
         else if (status.NetworkType == NetworkType.None)
         {
             text = "无";
-            fgColor = Color.FromArgb(190, 255, 255, 255);
+            fgColor = isLightTaskbar
+                ? Color.FromArgb(165, 0x1A, 0x1A, 0x1A)
+                : Color.FromArgb(185, 255, 255, 255);
         }
         else
         {
             text = status.MicroNetworkTag;
-            fgColor = Color.White;
+            fgColor = isLightTaskbar ? Color.FromArgb(245, 0x1A, 0x1A, 0x1A) : Color.White;
         }
 
-        float scaleFactor = size / 32f;
-        float fontSize = (text.Length switch
+        float fontSize = text.Length switch
         {
-            <= 1 => 25f,
-            2 => 22f,
-            3 => 14.5f,
-            _ => 11.5f
-        }) * scaleFactor;
+            <= 1 => 23f,
+            2 => 20f,
+            3 => 14f,
+            _ => 11f
+        };
 
-        using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var font = CreateFluentUiFont(fontSize, text);
         using var sf = new StringFormat(StringFormat.GenericTypographic)
         {
             Alignment = StringAlignment.Center,
             LineAlignment = StringAlignment.Center,
             FormatFlags = StringFormatFlags.NoWrap
         };
-
-        // Windows 8.1 style dark outline around white glyph (like the IME "中" icon in 捕获.PNG)
-        using var outlineBrush = new SolidBrush(Color.FromArgb(175, 0, 0, 0));
         using var textBrush = new SolidBrush(fgColor);
 
-        float d = Math.Max(1f, scaleFactor);
-        PointF[] offsets =
-        [
-            new(-d, 0), new(d, 0), new(0, -d), new(0, d),
-            new(-d, -d), new(d, -d), new(-d, d), new(d, d)
-        ];
-
-        foreach (var off in offsets)
-        {
-            g.DrawString(text, font, outlineBrush, new RectangleF(off.X, off.Y, size, size), sf);
-        }
         g.DrawString(text, font, textBrush, new RectangleF(0, 0, size, size), sf);
-
-        return bmp;
+        return ConvertToFrozenBitmapSource(bmp);
     }
 
-    /// <summary>
-    /// Packs multi-resolution bitmaps (16x16 &amp; 32x32) into a single Windows .ico stream
-    /// so Windows picks the exact DPI-matched pixel-perfect frame without blurry downscaling.
-    /// </summary>
-    private static Icon CreateIconFromBitmaps(params Bitmap[] bitmaps)
+    private static Font CreateFluentUiFont(float fontSize, string text)
     {
+        if (text.Any(c => c > 0x7F))
+        {
+            return new Font("Microsoft YaHei UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        }
+
         try
         {
-            var entries = new List<(int size, byte[] png)>(bitmaps.Length);
-            foreach (var bmp in bitmaps)
+            using var family = new FontFamily("Segoe UI Variable Display");
+            if (family.IsStyleAvailable(FontStyle.Bold))
             {
-                using var pngMs = new MemoryStream();
-                bmp.Save(pngMs, ImageFormat.Png);
-                entries.Add((bmp.Width, pngMs.ToArray()));
+                return new Font(family, fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
             }
-
-            using var icoMs = new MemoryStream();
-            using (var bw = new BinaryWriter(icoMs, System.Text.Encoding.UTF8, leaveOpen: true))
-            {
-                bw.Write((ushort)0); // reserved
-                bw.Write((ushort)1); // type = ICO
-                bw.Write((ushort)entries.Count);
-
-                int offset = 6 + 16 * entries.Count;
-                foreach (var (sz, png) in entries)
-                {
-                    byte dim = sz >= 256 ? (byte)0 : (byte)sz;
-                    bw.Write(dim);
-                    bw.Write(dim);
-                    bw.Write((byte)0);
-                    bw.Write((byte)0);
-                    bw.Write((ushort)1);
-                    bw.Write((ushort)32);
-                    bw.Write((uint)png.Length);
-                    bw.Write((uint)offset);
-                    offset += png.Length;
-                }
-
-                foreach (var (_, png) in entries)
-                {
-                    bw.Write(png);
-                }
-            }
-
-            icoMs.Position = 0;
-            using var icon = new Icon(icoMs);
-            return (Icon)icon.Clone();
         }
-        finally
+        catch
         {
-            foreach (var bmp in bitmaps)
-            {
-                bmp.Dispose();
-            }
+            // Fallback to Segoe UI when Segoe UI Variable Display is unavailable
         }
+        return new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+    }
+
+    private static GraphicsPath CreateRoundedRectPath(RectangleF rect, float radius)
+    {
+        float d = Math.Min(radius * 2f, Math.Min(rect.Width, rect.Height));
+        var path = new GraphicsPath();
+        path.AddArc(rect.X, rect.Y, d, d, 180, 90);
+        path.AddArc(rect.Right - d, rect.Y, d, d, 270, 90);
+        path.AddArc(rect.Right - d, rect.Bottom - d, d, d, 0, 90);
+        path.AddArc(rect.X, rect.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+
+    private static BitmapSource ConvertToFrozenBitmapSource(Bitmap bmp)
+    {
+        using var ms = new MemoryStream();
+        bmp.Save(ms, ImageFormat.Png);
+        ms.Position = 0;
+
+        var frame = BitmapFrame.Create(ms, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+        frame.Freeze();
+        return frame;
     }
 }

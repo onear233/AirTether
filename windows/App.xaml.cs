@@ -1,12 +1,19 @@
 using System.Diagnostics;
-using System.Drawing;
+using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Windows;
-using System.Windows.Forms;
+using System.Windows.Controls;
+using System.Windows.Markup;
+using System.Windows.Threading;
 using AirTether.Models;
 using AirTether.Services;
 using AirTether.Tray;
 using AirTether.Views;
+using Microsoft.Win32;
+using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
+using TrayNotifyIcon = Wpf.Ui.Tray.Controls.NotifyIcon;
 
 namespace AirTether;
 
@@ -25,18 +32,31 @@ public partial class App : System.Windows.Application
     private BatteryAlertService? _batteryAlert;
     private FileTransferService? _fileTransfer;
     private FlyoutWindow? _flyout;
+    private Window? _trayHostWindow;
 
-    private NotifyIcon? _signalNotifyIcon;
-    private NotifyIcon? _networkNotifyIcon;
-    private Icon? _currentSignalIcon;
-    private Icon? _currentNetworkIcon;
+    private TrayNotifyIcon? _signalNotifyIcon;
+    private TrayNotifyIcon? _networkNotifyIcon;
+    private string _lastSignalIconKey = "";
+    private string _lastNetworkIconKey = "";
+    private string _lastSignalTooltip = "";
+    private string _lastNetworkTooltip = "";
 
     private bool _lastKnownHotspotEnabled;
     private bool _pendingAutoConnect;
+    private bool _isOpeningFromTray;
+
+    private const int VkLbutton = 0x01;
+
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int vKey);
 
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        FrameworkElement.LanguageProperty.OverrideMetadata(
+            typeof(FrameworkElement),
+            new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("zh-CN")));
 
         _singleInstanceMutex = new Mutex(true, MutexName, out bool createdNew);
         if (!createdNew)
@@ -59,6 +79,27 @@ public partial class App : System.Windows.Application
         {
             Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout());
         }, null, -1, false);
+
+        ApplySystemTheme();
+        SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+
+        // WPF-UI.Tray requires MainWindow to have an active PresentationSource during Register().
+        _trayHostWindow = new Window
+        {
+            Style = new Style(typeof(Window)),
+            Width = 1,
+            Height = 1,
+            Left = -32000,
+            Top = -32000,
+            Opacity = 0,
+            ShowInTaskbar = false,
+            ShowActivated = false,
+            WindowStyle = WindowStyle.ToolWindow,
+            ResizeMode = ResizeMode.NoResize
+        };
+        MainWindow = _trayHostWindow;
+        _trayHostWindow.Show();
+        _trayHostWindow.Hide();
 
         _settings = AppSettings.Load();
         _client = new BleHotspotClient(_settings);
@@ -88,7 +129,7 @@ public partial class App : System.Windows.Application
             _callNotifier?.HandleCallState(call, _client?.ConnectedDeviceName ?? "手机"));
         _client.EventJsonReceived += json => Dispatcher.BeginInvoke(() => OnBleEventJsonReceived(json));
 
-        UpdateTrayIcons();
+        UpdateTrayIcons(force: true);
 
         if (_settings.AutoReconnect && _settings.LastDeviceAddress.HasValue)
         {
@@ -99,6 +140,29 @@ public partial class App : System.Windows.Application
         {
             _flyout.ShowFlyout();
         }
+    }
+
+    private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+    {
+        if (e.Category != UserPreferenceCategory.General)
+            return;
+
+        Dispatcher.BeginInvoke(() =>
+        {
+            ApplySystemTheme();
+            _flyout?.RefreshUi();
+            UpdateTrayIcons(force: true);
+        });
+    }
+
+    private static void ApplySystemTheme()
+    {
+        bool isLight = TrayIconRenderer.IsAppLightTheme();
+        ApplicationThemeManager.Apply(
+            isLight ? ApplicationTheme.Light : ApplicationTheme.Dark,
+            WindowBackdropType.Mica,
+            true);
+        ApplicationAccentColorManager.ApplySystemAccent();
     }
 
     private async Task SendClipboardToPhoneAsync()
@@ -312,9 +376,15 @@ public partial class App : System.Windows.Application
 
     private void SetupTrayIcons()
     {
-        var signalMenu = new ContextMenuStrip();
-        signalMenu.Items.Add("打开控制面板", null, (_, _) => _flyout?.ShowFlyout());
-        signalMenu.Items.Add("开关手机热点", null, async (_, _) =>
+        bool isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
+        var initialStatus = _client?.CurrentStatus ?? new HotspotStatus();
+        var initialConn = _client?.ConnectionState ?? BleConnectionState.Disconnected;
+
+        var trayMenuFont = new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
+        var signalMenu = new ContextMenu { FontFamily = trayMenuFont };
+        signalMenu.Items.Add(CreateMenuItem("打开控制面板", SymbolRegular.Window20, (_, _) =>
+            Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout(), DispatcherPriority.Background)));
+        signalMenu.Items.Add(CreateMenuItem("开关手机热点", SymbolRegular.Wifi120, async (_, _) =>
         {
             if (_client?.ConnectionState == BleConnectionState.Connected)
             {
@@ -324,42 +394,60 @@ public partial class App : System.Windows.Application
             {
                 _flyout?.ShowFlyout();
             }
-        });
-        signalMenu.Items.Add("发送剪贴板到手机", null, async (_, _) => await SendClipboardToPhoneAsync());
-        signalMenu.Items.Add("无网快传文件到手机...", null, async (_, _) => await SendFileToPhoneFromPickerAsync());
-        signalMenu.Items.Add("设置...", null, (_, _) => OpenSettingsDialog());
-        signalMenu.Items.Add(new ToolStripSeparator());
-        signalMenu.Items.Add("退出", null, (_, _) => ExitApplication());
+        }));
+        signalMenu.Items.Add(CreateMenuItem("发送剪贴板到手机", SymbolRegular.ClipboardPaste20, async (_, _) => await SendClipboardToPhoneAsync()));
+        signalMenu.Items.Add(CreateMenuItem("无网快传文件到手机...", SymbolRegular.Share20, async (_, _) => await SendFileToPhoneFromPickerAsync()));
+        signalMenu.Items.Add(CreateMenuItem("设置...", SymbolRegular.Settings20, (_, _) => OpenSettingsDialog()));
+        signalMenu.Items.Add(new Separator());
+        signalMenu.Items.Add(CreateMenuItem("退出", SymbolRegular.ArrowExit20, (_, _) => ExitApplication()));
 
-        _signalNotifyIcon = new NotifyIcon
+        _signalNotifyIcon = new TrayNotifyIcon
         {
-            Visible = true,
-            ContextMenuStrip = signalMenu,
-            Text = "AirTether - 信号"
+            FocusOnLeftClick = false,
+            MenuOnRightClick = true,
+            Menu = signalMenu,
+            TooltipText = "AirTether - 信号",
+            Icon = TrayIconRenderer.RenderSignalIcon(initialConn, initialStatus, isLightTaskbar)
         };
-        _signalNotifyIcon.MouseClick += OnTrayIconMouseClick;
+        _signalNotifyIcon.LeftClick += OnTrayIconLeftClick;
+        _signalNotifyIcon.Register();
 
-        var networkMenu = new ContextMenuStrip();
-        networkMenu.Items.Add("自定义显示文本...", null, (_, _) => OpenCustomNetworkTextDialog());
-        networkMenu.Items.Add("恢复自动显示 (跟随手机)", null, (_, _) =>
+        var networkMenu = new ContextMenu { FontFamily = trayMenuFont };
+        networkMenu.Items.Add(CreateMenuItem("自定义显示文本...", SymbolRegular.Edit20, (_, _) => OpenCustomNetworkTextDialog()));
+        networkMenu.Items.Add(CreateMenuItem("恢复自动显示 (跟随手机)", SymbolRegular.ArrowReset20, (_, _) =>
         {
             if (_settings is null) return;
             _settings.CustomNetworkText = "";
             _settings.Save();
-            UpdateTrayIcons();
-        });
-        networkMenu.Items.Add(new ToolStripSeparator());
-        networkMenu.Items.Add("打开控制面板", null, (_, _) => _flyout?.ShowFlyout());
-        networkMenu.Items.Add("设置...", null, (_, _) => OpenSettingsDialog());
-        networkMenu.Items.Add("退出", null, (_, _) => ExitApplication());
+            UpdateTrayIcons(force: true);
+        }));
+        networkMenu.Items.Add(new Separator());
+        networkMenu.Items.Add(CreateMenuItem("打开控制面板", SymbolRegular.Window20, (_, _) =>
+            Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout(), DispatcherPriority.Background)));
+        networkMenu.Items.Add(CreateMenuItem("设置...", SymbolRegular.Settings20, (_, _) => OpenSettingsDialog()));
+        networkMenu.Items.Add(CreateMenuItem("退出", SymbolRegular.ArrowExit20, (_, _) => ExitApplication()));
 
-        _networkNotifyIcon = new NotifyIcon
+        _networkNotifyIcon = new TrayNotifyIcon
         {
-            Visible = true,
-            ContextMenuStrip = networkMenu,
-            Text = "AirTether - 网络制式"
+            FocusOnLeftClick = false,
+            MenuOnRightClick = true,
+            Menu = networkMenu,
+            TooltipText = "AirTether - 网络制式",
+            Icon = TrayIconRenderer.RenderNetworkTextIcon(initialConn, initialStatus, _settings?.CustomNetworkText, isLightTaskbar)
         };
-        _networkNotifyIcon.MouseClick += OnTrayIconMouseClick;
+        _networkNotifyIcon.LeftClick += OnTrayIconLeftClick;
+        _networkNotifyIcon.Register();
+    }
+
+    private static Wpf.Ui.Controls.MenuItem CreateMenuItem(string header, SymbolRegular symbol, RoutedEventHandler onClick)
+    {
+        var item = new Wpf.Ui.Controls.MenuItem
+        {
+            Header = header,
+            Icon = new SymbolIcon(symbol)
+        };
+        item.Click += onClick;
+        return item;
     }
 
     private void OpenSettingsDialog()
@@ -371,21 +459,40 @@ public partial class App : System.Windows.Application
         {
             _proximityLock?.OnSettingsUpdated();
             _batteryAlert?.Reset();
+            UpdateTrayIcons(force: true);
         }
         _flyout?.RefreshUi();
     }
 
-    private void OnTrayIconMouseClick(object? sender, MouseEventArgs args)
+    private async void OnTrayIconLeftClick([NotNull] TrayNotifyIcon sender, RoutedEventArgs args)
     {
-        if (args.Button != MouseButtons.Left || _flyout is null) return;
+        if (_flyout is null) return;
 
         if (_flyout.IsVisible)
         {
             _flyout.Hide();
+            return;
         }
-        else if ((DateTime.UtcNow - _flyout.LastHiddenUtc).TotalMilliseconds > 220)
+
+        if ((DateTime.UtcNow - _flyout.LastHiddenUtc).TotalMilliseconds <= 280 || _isOpeningFromTray)
         {
+            return;
+        }
+
+        _isOpeningFromTray = true;
+        try
+        {
+            // Wpf.Ui.Tray fires LeftClick on WM_LBUTTONDOWN; wait for mouse-up so the taskbar/overflow tray releases focus first.
+            for (int i = 0; i < 27 && (GetAsyncKeyState(VkLbutton) & 0x8000) != 0; i++)
+            {
+                await Task.Delay(15);
+            }
+            await Task.Delay(25);
             _flyout.ShowFlyout();
+        }
+        finally
+        {
+            _isOpeningFromTray = false;
         }
     }
 
@@ -397,46 +504,51 @@ public partial class App : System.Windows.Application
         {
             _settings.CustomNetworkText = dlg.ResultText;
             _settings.Save();
-            UpdateTrayIcons();
+            UpdateTrayIcons(force: true);
         }
     }
 
-    private void UpdateTrayIcons()
+    private void UpdateTrayIcons(bool force = false)
     {
         if (_client is null || _settings is null) return;
 
+        bool isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
+        var connState = _client.ConnectionState;
+        var st = _client.CurrentStatus;
+
         if (_signalNotifyIcon is not null)
         {
-            var newSig = TrayIconRenderer.RenderSignalIcon(_client.ConnectionState, _client.CurrentStatus);
-            var oldSig = _currentSignalIcon;
-            _currentSignalIcon = newSig;
-            _signalNotifyIcon.Icon = newSig;
-            oldSig?.Dispose();
+            int bars = connState == BleConnectionState.Connected ? Math.Clamp(st.SignalBars, 0, 4) : 0;
+            bool hsEnabled = connState == BleConnectionState.Connected && st.HotspotEnabled;
+            string sigKey = $"{(int)connState}:{bars}:{hsEnabled}:{isLightTaskbar}";
+            if (force || sigKey != _lastSignalIconKey)
+            {
+                _lastSignalIconKey = sigKey;
+                _signalNotifyIcon.Icon = TrayIconRenderer.RenderSignalIcon(connState, st, isLightTaskbar);
+            }
         }
 
         if (_networkNotifyIcon is not null)
         {
-            var newNet = TrayIconRenderer.RenderNetworkTextIcon(
-                _client.ConnectionState,
-                _client.CurrentStatus,
-                _settings.CustomNetworkText);
-            var oldNet = _currentNetworkIcon;
-            _currentNetworkIcon = newNet;
-            _networkNotifyIcon.Icon = newNet;
-            oldNet?.Dispose();
+            string custom = _settings.CustomNetworkText.Trim();
+            string netKey = $"{(int)connState}:{(int)st.NetworkType}:{custom}:{isLightTaskbar}";
+            if (force || netKey != _lastNetworkIconKey)
+            {
+                _lastNetworkIconKey = netKey;
+                _networkNotifyIcon.Icon = TrayIconRenderer.RenderNetworkTextIcon(connState, st, custom, isLightTaskbar);
+            }
         }
 
         string tooltip;
-        if (_client.ConnectionState == BleConnectionState.Connected)
+        if (connState == BleConnectionState.Connected)
         {
-            var st = _client.CurrentStatus;
             string hs = st.HotspotEnabled ? "热点已开" : "热点已关";
             string bat = st.BatteryPercent >= 0
                 ? (st.IsCharging ? $" · 充电{st.BatteryPercent}%" : $" · 电量{st.BatteryPercent}%")
                 : "";
             tooltip = $"{_client.ConnectedDeviceName}\n{st.NetworkLabel} ({st.SignalBars}/4) · {hs}{bat}";
         }
-        else if (_client.ConnectionState == BleConnectionState.Connecting)
+        else if (connState == BleConnectionState.Connecting)
         {
             tooltip = $"正在连接 {_client.ConnectedDeviceName}...";
         }
@@ -446,20 +558,32 @@ public partial class App : System.Windows.Application
         }
 
         string clamped = tooltip.Length > 63 ? tooltip[..63] : tooltip;
-        if (_signalNotifyIcon is not null) _signalNotifyIcon.Text = clamped;
+        if (_signalNotifyIcon is not null && (force || clamped != _lastSignalTooltip))
+        {
+            _lastSignalTooltip = clamped;
+            _signalNotifyIcon.TooltipText = clamped;
+        }
         if (_networkNotifyIcon is not null)
         {
             string netTip = string.IsNullOrWhiteSpace(_settings.CustomNetworkText)
                 ? clamped
                 : $"自定义: {_settings.CustomNetworkText}\n{clamped}";
-            _networkNotifyIcon.Text = netTip.Length > 63 ? netTip[..63] : netTip;
+            string clampedNetTip = netTip.Length > 63 ? netTip[..63] : netTip;
+            if (force || clampedNetTip != _lastNetworkTooltip)
+            {
+                _lastNetworkTooltip = clampedNetTip;
+                _networkNotifyIcon.TooltipText = clampedNetTip;
+            }
         }
     }
 
     private void ExitApplication()
     {
-        DisposeNotifyIcon(ref _signalNotifyIcon, ref _currentSignalIcon);
-        DisposeNotifyIcon(ref _networkNotifyIcon, ref _currentNetworkIcon);
+        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        DisposeNotifyIcon(ref _signalNotifyIcon);
+        DisposeNotifyIcon(ref _networkNotifyIcon);
+        _trayHostWindow?.Close();
+        _trayHostWindow = null;
 
         _fileTransfer?.Dispose();
         _proximityLock?.Dispose();
@@ -472,22 +596,30 @@ public partial class App : System.Windows.Application
         Shutdown();
     }
 
-    private static void DisposeNotifyIcon(ref NotifyIcon? notifyIcon, ref Icon? currentIcon)
+    private static void DisposeNotifyIcon(ref TrayNotifyIcon? notifyIcon)
     {
         if (notifyIcon is not null)
         {
-            notifyIcon.Visible = false;
+            try
+            {
+                notifyIcon.Unregister();
+            }
+            catch
+            {
+                // Ignore shell unregister errors on shutdown
+            }
             notifyIcon.Dispose();
             notifyIcon = null;
         }
-        currentIcon?.Dispose();
-        currentIcon = null;
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
-        DisposeNotifyIcon(ref _signalNotifyIcon, ref _currentSignalIcon);
-        DisposeNotifyIcon(ref _networkNotifyIcon, ref _currentNetworkIcon);
+        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+        DisposeNotifyIcon(ref _signalNotifyIcon);
+        DisposeNotifyIcon(ref _networkNotifyIcon);
+        _trayHostWindow?.Close();
+        _trayHostWindow = null;
         _fileTransfer?.Dispose();
         _proximityLock?.Dispose();
         _wifiConnector?.Dispose();

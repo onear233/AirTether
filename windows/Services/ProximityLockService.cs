@@ -16,13 +16,15 @@ public sealed class ProximityLockService : IDisposable
     private readonly BleHotspotClient _client;
     private readonly AppSettings _settings;
     private readonly System.Threading.Timer _timer;
+    private readonly object _stateLock = new();
 
     private BluetoothLEAdvertisementWatcher? _passiveWatcher;
+    private bool _timerRunning;
     private bool _armed;
     private DateTime? _outOfRangeSinceUtc;
     private short? _latestRssi;
     private DateTime _latestRssiUtc = DateTime.MinValue;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event Action<string>? StatusChanged;
 
@@ -32,14 +34,14 @@ public sealed class ProximityLockService : IDisposable
         _settings = settings;
         _client.StateChanged += OnClientStateChanged;
         _client.TargetRssiObserved += OnClientRssiObserved;
-        _timer = new System.Threading.Timer(OnTick, null, 2000, 2000);
-        UpdatePassiveWatcherState();
+        _timer = new System.Threading.Timer(OnTick, null, Timeout.Infinite, Timeout.Infinite);
+        UpdateMonitoringState();
     }
 
     public void OnSettingsUpdated()
     {
         _outOfRangeSinceUtc = null;
-        UpdatePassiveWatcherState();
+        UpdateMonitoringState();
     }
 
     private void OnClientStateChanged()
@@ -54,41 +56,61 @@ public sealed class ProximityLockService : IDisposable
             _armed = false;
             _outOfRangeSinceUtc = null;
         }
-        UpdatePassiveWatcherState();
+        UpdateMonitoringState();
     }
 
-    private void UpdatePassiveWatcherState()
+    private void UpdateMonitoringState()
     {
-        if (_disposed) return;
-
-        bool shouldWatch = _settings.EnableProximityLock &&
-            _client.ConnectionState == BleConnectionState.Connected &&
-            !_client.IsScanning;
-
-        if (shouldWatch && _passiveWatcher is null)
+        lock (_stateLock)
         {
-            try
+            if (_disposed) return;
+
+            bool shouldRunTimer = _settings.EnableProximityLock &&
+                _armed &&
+                !_client.WasUserDisconnected;
+
+            if (shouldRunTimer && !_timerRunning)
             {
-                var w = new BluetoothLEAdvertisementWatcher
+                _timer.Change(2000, 2000);
+                _timerRunning = true;
+            }
+            else if (!shouldRunTimer && _timerRunning)
+            {
+                _timer.Change(Timeout.Infinite, Timeout.Infinite);
+                _timerRunning = false;
+            }
+
+            bool shouldWatch = _settings.EnableProximityLock &&
+                _client.ConnectionState == BleConnectionState.Connected &&
+                !_client.IsScanning &&
+                !_client.IsBackgroundScanning;
+
+            if (shouldWatch && _passiveWatcher is null)
+            {
+                try
                 {
-                    ScanningMode = BluetoothLEScanningMode.Passive
-                };
-                w.Received += OnPassiveAdvertisement;
-                w.Start();
-                _passiveWatcher = w;
+                    var w = new BluetoothLEAdvertisementWatcher
+                    {
+                        ScanningMode = BluetoothLEScanningMode.Passive
+                    };
+                    w.AdvertisementFilter.Advertisement.ServiceUuids.Add(BleProtocol.ServiceUuid);
+                    w.Received += OnPassiveAdvertisement;
+                    w.Start();
+                    _passiveWatcher = w;
+                }
+                catch
+                {
+                    // Non-fatal if adapter rejects concurrent passive watcher
+                }
             }
-            catch
+            else if (!shouldWatch && _passiveWatcher is not null)
             {
-                // Non-fatal if adapter rejects concurrent passive watcher
+                StopPassiveWatcherLocked();
             }
-        }
-        else if (!shouldWatch && _passiveWatcher is not null)
-        {
-            StopPassiveWatcher();
         }
     }
 
-    private void StopPassiveWatcher()
+    private void StopPassiveWatcherLocked()
     {
         var w = _passiveWatcher;
         _passiveWatcher = null;
@@ -108,12 +130,31 @@ public sealed class ProximityLockService : IDisposable
 
     private void OnClientRssiObserved(ulong addr, string name, short rssi)
     {
+        if (!_settings.EnableProximityLock) return;
         CheckAndRecordRssi(addr, name, rssi);
     }
 
     private void OnPassiveAdvertisement(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
     {
-        CheckAndRecordRssi(args.BluetoothAddress, args.Advertisement.LocalName, args.RawSignalStrengthInDBm);
+        if (_disposed || !_settings.EnableProximityLock) return;
+
+        ulong address = args.BluetoothAddress;
+        short rssi = args.RawSignalStrengthInDBm;
+        bool matchesAddress = (_client.ConnectedDeviceAddress.HasValue && address == _client.ConnectedDeviceAddress.Value) ||
+            (_settings.LastDeviceAddress.HasValue && address == _settings.LastDeviceAddress.Value);
+
+        if (matchesAddress)
+        {
+            _latestRssi = rssi;
+            _latestRssiUtc = DateTime.UtcNow;
+            return;
+        }
+
+        string localName = args.Advertisement.LocalName;
+        if (!string.IsNullOrWhiteSpace(localName))
+        {
+            CheckAndRecordRssi(address, localName, rssi);
+        }
     }
 
     private void CheckAndRecordRssi(ulong address, string? localName, short rssi)
@@ -138,6 +179,7 @@ public sealed class ProximityLockService : IDisposable
         if (_disposed || !_settings.EnableProximityLock || !_armed)
         {
             _outOfRangeSinceUtc = null;
+            UpdateMonitoringState();
             return;
         }
 
@@ -145,6 +187,7 @@ public sealed class ProximityLockService : IDisposable
         {
             _armed = false;
             _outOfRangeSinceUtc = null;
+            UpdateMonitoringState();
             return;
         }
 
@@ -164,6 +207,7 @@ public sealed class ProximityLockService : IDisposable
             {
                 _armed = false;
                 _outOfRangeSinceUtc = null;
+                UpdateMonitoringState();
                 StatusChanged?.Invoke("检测到手机已离开，已自动锁屏");
                 LockWorkStation();
             }
@@ -176,11 +220,16 @@ public sealed class ProximityLockService : IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _client.StateChanged -= OnClientStateChanged;
-        _client.TargetRssiObserved -= OnClientRssiObserved;
-        _timer.Dispose();
-        StopPassiveWatcher();
+        lock (_stateLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _timerRunning = false;
+            _client.StateChanged -= OnClientStateChanged;
+            _client.TargetRssiObserved -= OnClientRssiObserved;
+            _timer.Change(Timeout.Infinite, Timeout.Infinite);
+            _timer.Dispose();
+            StopPassiveWatcherLocked();
+        }
     }
 }

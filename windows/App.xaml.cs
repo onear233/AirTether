@@ -24,6 +24,7 @@ public partial class App : System.Windows.Application
 
     private Mutex? _singleInstanceMutex;
     private EventWaitHandle? _activateEvent;
+    private RegisteredWaitHandle? _activateWaitHandle;
     private AppSettings? _settings;
     private BleHotspotClient? _client;
     private IncomingCallNotifier? _callNotifier;
@@ -40,10 +41,12 @@ public partial class App : System.Windows.Application
     private string _lastNetworkIconKey = "";
     private string _lastSignalTooltip = "";
     private string _lastNetworkTooltip = "";
+    private bool _isLightTaskbar;
 
     private bool _lastKnownHotspotEnabled;
     private bool _pendingAutoConnect;
     private bool _isOpeningFromTray;
+    private bool _cleanedUp;
 
     private const int VkLbutton = 0x01;
 
@@ -75,11 +78,12 @@ public partial class App : System.Windows.Application
         }
 
         _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
-        ThreadPool.RegisterWaitForSingleObject(_activateEvent, (_, _) =>
+        _activateWaitHandle = ThreadPool.RegisterWaitForSingleObject(_activateEvent, (_, _) =>
         {
             Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout());
         }, null, -1, false);
 
+        _isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
         ApplySystemTheme();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
@@ -131,9 +135,10 @@ public partial class App : System.Windows.Application
 
         UpdateTrayIcons(force: true);
 
-        if (_settings.AutoReconnect && _settings.LastDeviceAddress.HasValue)
+        if (_settings.AutoReconnect &&
+            (_settings.LastDeviceAddress.HasValue || !string.IsNullOrWhiteSpace(_settings.LastDeviceName)))
         {
-            _client.StartScan();
+            _client.StartBackgroundReconnectScan();
         }
 
         if (Debugger.IsAttached)
@@ -149,6 +154,7 @@ public partial class App : System.Windows.Application
 
         Dispatcher.BeginInvoke(() =>
         {
+            _isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
             ApplySystemTheme();
             _flyout?.RefreshUi();
             UpdateTrayIcons(force: true);
@@ -376,7 +382,7 @@ public partial class App : System.Windows.Application
 
     private void SetupTrayIcons()
     {
-        bool isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
+        bool isLightTaskbar = _isLightTaskbar;
         var initialStatus = _client?.CurrentStatus ?? new HotspotStatus();
         var initialConn = _client?.ConnectionState ?? BleConnectionState.Disconnected;
 
@@ -453,10 +459,11 @@ public partial class App : System.Windows.Application
     private void OpenSettingsDialog()
     {
         if (_settings is null) return;
-        _flyout?.Hide();
+        _flyout?.HideFlyout();
         var dlg = new SettingsWindow(_settings);
         if (dlg.ShowDialog() == true)
         {
+            _client?.OnSettingsUpdated();
             _proximityLock?.OnSettingsUpdated();
             _batteryAlert?.Reset();
             UpdateTrayIcons(force: true);
@@ -470,7 +477,7 @@ public partial class App : System.Windows.Application
 
         if (_flyout.IsVisible)
         {
-            _flyout.Hide();
+            _flyout.HideFlyout();
             return;
         }
 
@@ -512,7 +519,7 @@ public partial class App : System.Windows.Application
     {
         if (_client is null || _settings is null) return;
 
-        bool isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
+        bool isLightTaskbar = _isLightTaskbar;
         var connState = _client.ConnectionState;
         var st = _client.CurrentStatus;
 
@@ -579,21 +586,83 @@ public partial class App : System.Windows.Application
 
     private void ExitApplication()
     {
+        CleanupResources();
+        Shutdown();
+    }
+
+    private void CleanupResources()
+    {
+        if (_cleanedUp) return;
+        _cleanedUp = true;
+
         SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
         DisposeNotifyIcon(ref _signalNotifyIcon);
         DisposeNotifyIcon(ref _networkNotifyIcon);
-        _trayHostWindow?.Close();
+
+        try { _trayHostWindow?.Close(); } catch { }
         _trayHostWindow = null;
 
         _fileTransfer?.Dispose();
+        _fileTransfer = null;
+
         _proximityLock?.Dispose();
+        _proximityLock = null;
+
         _wifiConnector?.Dispose();
-        _flyout?.Close();
+        _wifiConnector = null;
+
+        try { _flyout?.Close(); } catch { }
+        _flyout = null;
+
         _client?.Dispose();
-        _activateEvent?.Dispose();
-        _singleInstanceMutex?.ReleaseMutex();
-        _singleInstanceMutex?.Dispose();
-        Shutdown();
+        _client = null;
+
+        if (_activateWaitHandle is not null)
+        {
+            try
+            {
+                _activateWaitHandle.Unregister(null);
+            }
+            catch
+            {
+                // Ignore
+            }
+            _activateWaitHandle = null;
+        }
+
+        if (_activateEvent is not null)
+        {
+            try
+            {
+                _activateEvent.Dispose();
+            }
+            catch
+            {
+                // Ignore
+            }
+            _activateEvent = null;
+        }
+
+        if (_singleInstanceMutex is not null)
+        {
+            try
+            {
+                _singleInstanceMutex.ReleaseMutex();
+            }
+            catch
+            {
+                // Ignore if not owned
+            }
+            try
+            {
+                _singleInstanceMutex.Dispose();
+            }
+            catch
+            {
+                // Ignore
+            }
+            _singleInstanceMutex = null;
+        }
     }
 
     private static void DisposeNotifyIcon(ref TrayNotifyIcon? notifyIcon)
@@ -615,15 +684,7 @@ public partial class App : System.Windows.Application
 
     protected override void OnExit(ExitEventArgs e)
     {
-        SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
-        DisposeNotifyIcon(ref _signalNotifyIcon);
-        DisposeNotifyIcon(ref _networkNotifyIcon);
-        _trayHostWindow?.Close();
-        _trayHostWindow = null;
-        _fileTransfer?.Dispose();
-        _proximityLock?.Dispose();
-        _wifiConnector?.Dispose();
-        _client?.Dispose();
+        CleanupResources();
         base.OnExit(e);
     }
 }

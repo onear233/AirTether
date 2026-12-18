@@ -10,9 +10,23 @@ namespace AirTether.Services;
 
 public sealed class BleHotspotClient : IDisposable
 {
+    private const int ManualActiveScanDurationMs = 25_000;
+    private const int BriefActiveProbeDurationMs = 5_000;
+    private const int BriefActiveProbeCooldownSeconds = 20;
+    private const int DevicesUpdatedThrottleMs = 750;
+    private const int SeenDevicesPruneIntervalSeconds = 60;
+    private const int SeenDevicesPruneCountThreshold = 100;
+    private const int SeenDevicesMaxEntries = 128;
+    private const int SeenDevicesMaxAgeSeconds = 120;
+    private const int NonTargetMaxAgeSeconds = 30;
+
+    private static readonly int[] AutoReconnectBackoffMs = [3000, 5000, 10000, 30000];
+
     private readonly AppSettings _settings;
     private readonly ConcurrentDictionary<ulong, DiscoveredBleDevice> _seenDevices = new();
     private readonly SemaphoreSlim _connectLock = new(1, 1);
+    private readonly object _scanLock = new();
+    private readonly System.Threading.Timer _devicesUpdatedTimer;
 
     private BluetoothLEAdvertisementWatcher? _watcher;
     private BluetoothLEDevice? _device;
@@ -26,13 +40,23 @@ public sealed class BleHotspotClient : IDisposable
     private readonly BleFrameCodec _frameCodec = new();
     private readonly SemaphoreSlim _eventWriteLock = new(1, 1);
     private CancellationTokenSource? _pollCts;
+    private CancellationTokenSource? _activeScanTimeoutCts;
+    private CancellationTokenSource? _reconnectScanCts;
 
     private int _autoConnectInFlight;
     private int _disconnectHandling;
+    private int _consecutiveAutoReconnectFailures;
+    private int _devicesUpdatePending;
+    private int _pruneInFlight;
+    private long _lastDevicesUpdatedTick;
+    private long _lastSeenPruneTick;
     private DateTime _lastAutoConnectAttemptUtc = DateTime.MinValue;
+    private DateTime _lastActiveProbeUtc = DateTime.MinValue;
     private DateTime _lastStatusActivityUtc = DateTime.MinValue;
+    private bool _isBackgroundScan;
+    private bool _isActiveProbeScan;
     private bool _userRequestedDisconnect;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public event Action? StateChanged;
     public event Action? DevicesUpdated;
@@ -48,16 +72,24 @@ public sealed class BleHotspotClient : IDisposable
     public ulong? ConnectedDeviceAddress { get; private set; }
     public bool WasUserDisconnected => _userRequestedDisconnect;
     public bool IsScanning { get; private set; }
+    public bool IsBackgroundScanning { get; private set; }
     public string LastError { get; private set; } = "";
 
     public BleHotspotClient(AppSettings settings)
     {
         _settings = settings;
+        _lastSeenPruneTick = Environment.TickCount64;
+        _devicesUpdatedTimer = new System.Threading.Timer(OnDevicesUpdatedTimerTick, null, Timeout.Infinite, Timeout.Infinite);
     }
+
+    private bool HasReconnectTarget() =>
+        _settings.LastDeviceAddress.HasValue || !string.IsNullOrWhiteSpace(_settings.LastDeviceName);
 
     public IReadOnlyList<DiscoveredBleDevice> GetTargetDevices()
     {
-        var cutoff = DateTime.UtcNow.AddSeconds(-45);
+        var now = DateTime.UtcNow;
+        PruneSeenDevicesIfNeeded(now, force: false);
+        var cutoff = now.AddSeconds(-45);
         return _seenDevices.Values
             .Where(d => d.HasTargetService && d.LastSeen >= cutoff)
             .OrderByDescending(d => d.Address == _settings.LastDeviceAddress)
@@ -65,35 +97,224 @@ public sealed class BleHotspotClient : IDisposable
             .ToList();
     }
 
+    /// <summary>
+    /// Starts a timed manual Active scan (25s) to discover nearby devices and read ScanResponse names.
+    /// When the timeout expires, automatically stops or falls back to low-power background passive reconnect.
+    /// </summary>
     public void StartScan()
     {
-        if (_disposed || IsScanning) return;
+        if (_disposed) return;
 
-        try
+        Interlocked.Exchange(ref _consecutiveAutoReconnectFailures, 0);
+        CancelScheduledReconnectScan();
+
+        bool started = false;
+        string? errorMsg = null;
+
+        lock (_scanLock)
         {
-            var watcher = new BluetoothLEAdvertisementWatcher
+            if (_disposed || IsScanning) return;
+
+            StopWatcherInternalLocked();
+
+            try
             {
-                ScanningMode = BluetoothLEScanningMode.Active
-            };
-            watcher.Received += OnAdvertisementReceived;
-            watcher.Stopped += OnWatcherStopped;
-            watcher.Start();
-            _watcher = watcher;
-            IsScanning = true;
-            LastError = "";
+                var watcher = new BluetoothLEAdvertisementWatcher
+                {
+                    ScanningMode = BluetoothLEScanningMode.Active
+                };
+                watcher.Received += OnAdvertisementReceived;
+                watcher.Stopped += OnWatcherStopped;
+                watcher.Start();
+
+                _watcher = watcher;
+                IsScanning = true;
+                IsBackgroundScanning = false;
+                _isBackgroundScan = false;
+                _isActiveProbeScan = false;
+                LastError = "";
+                started = true;
+                ScheduleActiveScanTimeoutLocked(ManualActiveScanDurationMs, isBriefProbe: false);
+            }
+            catch (Exception ex)
+            {
+                errorMsg = $"无法启动蓝牙扫描: {ex.Message}";
+                LastError = errorMsg;
+            }
+        }
+
+        if (started)
+        {
             Log("开始扫描 BLE 热点设备...");
             StateChanged?.Invoke();
         }
-        catch (Exception ex)
+        else if (errorMsg is not null)
         {
-            LastError = $"无法启动蓝牙扫描: {ex.Message}";
-            Log(LastError);
+            Log(errorMsg);
             StateChanged?.Invoke();
+        }
+    }
+
+    /// <summary>
+    /// Starts a low-power Passive BLE scan filtered by AirTether ServiceUuid for background auto-reconnect.
+    /// </summary>
+    public void StartBackgroundReconnectScan()
+    {
+        if (_disposed || !_settings.AutoReconnect || _userRequestedDisconnect) return;
+        if (ConnectionState != BleConnectionState.Disconnected || !HasReconnectTarget()) return;
+
+        bool started = false;
+        string? errorMsg = null;
+
+        lock (_scanLock)
+        {
+            if (_disposed || IsScanning || (_isBackgroundScan && !_isActiveProbeScan && _watcher is not null))
+                return;
+
+            StopWatcherInternalLocked();
+
+            try
+            {
+                var watcher = new BluetoothLEAdvertisementWatcher
+                {
+                    ScanningMode = BluetoothLEScanningMode.Passive
+                };
+                watcher.AdvertisementFilter.Advertisement.ServiceUuids.Add(BleProtocol.ServiceUuid);
+                watcher.Received += OnAdvertisementReceived;
+                watcher.Stopped += OnWatcherStopped;
+                watcher.Start();
+
+                _watcher = watcher;
+                IsScanning = false;
+                IsBackgroundScanning = true;
+                _isBackgroundScan = true;
+                _isActiveProbeScan = false;
+                started = true;
+            }
+            catch (Exception ex)
+            {
+                errorMsg = $"后台自动重连监听启动失败: {ex.Message}";
+            }
+        }
+
+        if (started)
+        {
+            Log("已进入低功耗后台自动重连监听...");
+            StateChanged?.Invoke();
+        }
+        else if (errorMsg is not null)
+        {
+            Log(errorMsg);
+            ScheduleReconnectScan(AutoReconnectBackoffMs[^1]);
+        }
+    }
+
+    /// <summary>
+    /// Runs a brief 5-second Active probe when a target ServiceUuid packet arrives from an unknown MAC
+    /// (e.g. after Android RPA MAC rotation) so we can read LocalName from ScanResponse and auto-reconnect.
+    /// </summary>
+    private void TryStartBriefActiveProbeScan()
+    {
+        if (_disposed || !_settings.AutoReconnect || _userRequestedDisconnect) return;
+        if (ConnectionState != BleConnectionState.Disconnected) return;
+        if ((DateTime.UtcNow - _lastActiveProbeUtc).TotalSeconds < BriefActiveProbeCooldownSeconds) return;
+
+        lock (_scanLock)
+        {
+            if (_disposed || IsScanning || _isActiveProbeScan) return;
+            if ((DateTime.UtcNow - _lastActiveProbeUtc).TotalSeconds < BriefActiveProbeCooldownSeconds) return;
+
+            _lastActiveProbeUtc = DateTime.UtcNow;
+            StopWatcherInternalLocked();
+
+            try
+            {
+                var watcher = new BluetoothLEAdvertisementWatcher
+                {
+                    ScanningMode = BluetoothLEScanningMode.Active
+                };
+                watcher.Received += OnAdvertisementReceived;
+                watcher.Stopped += OnWatcherStopped;
+                watcher.Start();
+
+                _watcher = watcher;
+                IsScanning = false;
+                IsBackgroundScanning = true;
+                _isBackgroundScan = true;
+                _isActiveProbeScan = true;
+                ScheduleActiveScanTimeoutLocked(BriefActiveProbeDurationMs, isBriefProbe: true);
+            }
+            catch
+            {
+                // Fall back to passive scan on failure
+                IsBackgroundScanning = false;
+                _isBackgroundScan = false;
+                _isActiveProbeScan = false;
+                ScheduleReconnectScan(5000);
+            }
+        }
+    }
+
+    public void OnSettingsUpdated()
+    {
+        if (_disposed) return;
+
+        if (!_settings.AutoReconnect)
+        {
+            CancelScheduledReconnectScan();
+            bool shouldNotify = false;
+            lock (_scanLock)
+            {
+                if (!IsScanning && IsBackgroundScanning)
+                {
+                    StopWatcherInternalLocked();
+                    IsBackgroundScanning = false;
+                    _isBackgroundScan = false;
+                    _isActiveProbeScan = false;
+                    shouldNotify = true;
+                }
+            }
+            if (shouldNotify)
+            {
+                StateChanged?.Invoke();
+            }
+        }
+        else if (!_userRequestedDisconnect &&
+                 ConnectionState == BleConnectionState.Disconnected &&
+                 !IsScanning &&
+                 !IsBackgroundScanning &&
+                 HasReconnectTarget())
+        {
+            StartBackgroundReconnectScan();
         }
     }
 
     public void StopScan()
     {
+        CancelScheduledReconnectScan();
+
+        bool stateChanged;
+        lock (_scanLock)
+        {
+            bool wasActive = IsScanning || IsBackgroundScanning || _watcher is not null;
+            StopWatcherInternalLocked();
+            IsScanning = false;
+            IsBackgroundScanning = false;
+            _isBackgroundScan = false;
+            _isActiveProbeScan = false;
+            stateChanged = wasActive;
+        }
+
+        if (stateChanged)
+        {
+            StateChanged?.Invoke();
+        }
+    }
+
+    private void StopWatcherInternalLocked()
+    {
+        CancelActiveScanTimeoutLocked();
+
         var watcher = _watcher;
         _watcher = null;
         if (watcher is not null)
@@ -109,53 +330,196 @@ public sealed class BleHotspotClient : IDisposable
                 // Ignore
             }
         }
-        if (IsScanning)
+    }
+
+    private void ScheduleActiveScanTimeoutLocked(int durationMs, bool isBriefProbe)
+    {
+        CancelActiveScanTimeoutLocked();
+        var cts = new CancellationTokenSource();
+        _activeScanTimeoutCts = cts;
+        var token = cts.Token;
+
+        _ = Task.Run(async () =>
         {
-            IsScanning = false;
-            StateChanged?.Invoke();
+            try
+            {
+                await Task.Delay(durationMs, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+
+            if (token.IsCancellationRequested || _disposed) return;
+
+            bool shouldNotify = false;
+            bool shouldResumePassive = false;
+
+            lock (_scanLock)
+            {
+                if (!ReferenceEquals(_activeScanTimeoutCts, cts)) return;
+                if (isBriefProbe && !_isActiveProbeScan) return;
+                if (!isBriefProbe && !IsScanning) return;
+
+                StopWatcherInternalLocked();
+                IsScanning = false;
+                IsBackgroundScanning = false;
+                _isBackgroundScan = false;
+                _isActiveProbeScan = false;
+                shouldNotify = true;
+
+                shouldResumePassive = _settings.AutoReconnect &&
+                    !_userRequestedDisconnect &&
+                    ConnectionState == BleConnectionState.Disconnected &&
+                    HasReconnectTarget();
+            }
+
+            if (shouldResumePassive)
+            {
+                StartBackgroundReconnectScan();
+            }
+            else if (shouldNotify)
+            {
+                Log("主动扫描已自动结束");
+                StateChanged?.Invoke();
+            }
+        }, token);
+    }
+
+    private void CancelActiveScanTimeoutLocked()
+    {
+        var cts = _activeScanTimeoutCts;
+        _activeScanTimeoutCts = null;
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+            catch
+            {
+                // Ignore
+            }
         }
     }
 
     private void OnWatcherStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args)
     {
-        if (ReferenceEquals(_watcher, sender))
+        bool shouldNotify = false;
+        bool shouldRetryBackground = false;
+
+        lock (_scanLock)
         {
-            IsScanning = false;
-            if (args.Error != BluetoothError.Success)
+            if (ReferenceEquals(_watcher, sender))
             {
-                LastError = $"蓝牙扫描停止: {args.Error}";
+                bool wasBackground = _isBackgroundScan;
+                _watcher = null;
+                CancelActiveScanTimeoutLocked();
+                IsScanning = false;
+                IsBackgroundScanning = false;
+                _isBackgroundScan = false;
+                _isActiveProbeScan = false;
+
+                if (args.Error != BluetoothError.Success)
+                {
+                    if (!wasBackground)
+                    {
+                        LastError = $"蓝牙扫描停止: {args.Error}";
+                    }
+                    else if (_settings.AutoReconnect && !_userRequestedDisconnect && ConnectionState == BleConnectionState.Disconnected && !_disposed)
+                    {
+                        shouldRetryBackground = true;
+                    }
+                }
+                shouldNotify = true;
             }
+        }
+
+        if (shouldRetryBackground)
+        {
+            ScheduleReconnectScan(15_000);
+        }
+
+        if (shouldNotify)
+        {
             StateChanged?.Invoke();
         }
     }
 
     private void OnAdvertisementReceived(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
     {
+        if (_disposed) return;
+
         ulong addr = args.BluetoothAddress;
-        var entry = _seenDevices.GetOrAdd(addr, _ => new DiscoveredBleDevice
-        {
-            Address = addr,
-            FormattedAddress = FormatMacAddress(addr)
-        });
+        short rssi = args.RawSignalStrengthInDBm;
+        var adv = args.Advertisement;
+        bool hasServiceUuid = adv.ServiceUuids.Contains(BleProtocol.ServiceUuid);
+        string localName = adv.LocalName ?? "";
+        bool hasLocalName = !string.IsNullOrWhiteSpace(localName);
 
-        entry.Rssi = args.RawSignalStrengthInDBm;
-        entry.LastSeen = DateTime.UtcNow;
+        bool isKnownAddr = _seenDevices.ContainsKey(addr);
+        bool isKnownTargetAddr =
+            (ConnectedDeviceAddress.HasValue && ConnectedDeviceAddress.Value == addr) ||
+            (_settings.LastDeviceAddress.HasValue && _settings.LastDeviceAddress.Value == addr);
 
-        if (!string.IsNullOrWhiteSpace(args.Advertisement.LocalName))
+        // Ignore anonymous unrelated advertisements completely to prevent _seenDevices bloat and CPU waste
+        if (!hasServiceUuid && !hasLocalName && !isKnownAddr && !isKnownTargetAddr)
         {
-            entry.Name = args.Advertisement.LocalName;
+            return;
         }
 
-        if (args.Advertisement.ServiceUuids.Contains(BleProtocol.ServiceUuid))
+        var now = DateTime.UtcNow;
+        bool isNewEntry = false;
+        var entry = _seenDevices.GetOrAdd(addr, _ =>
+        {
+            isNewEntry = true;
+            return new DiscoveredBleDevice
+            {
+                Address = addr,
+                FormattedAddress = FormatMacAddress(addr)
+            };
+        });
+
+        bool wasTarget = entry.HasTargetService;
+        short previousRssi = entry.Rssi;
+        string previousName = entry.Name;
+
+        entry.Rssi = rssi;
+        entry.LastSeen = now;
+
+        if (hasLocalName)
+        {
+            entry.Name = localName;
+        }
+
+        if (hasServiceUuid)
         {
             entry.HasTargetService = true;
         }
 
-        TargetRssiObserved?.Invoke(addr, entry.Name, entry.Rssi);
+        PruneSeenDevicesIfNeeded(now, force: false);
+
+        bool matchesConnectedName = !string.IsNullOrWhiteSpace(ConnectedDeviceName) &&
+            hasLocalName &&
+            string.Equals(localName, ConnectedDeviceName, StringComparison.OrdinalIgnoreCase);
+
+        if (entry.HasTargetService || isKnownTargetAddr || matchesConnectedName)
+        {
+            TargetRssiObserved?.Invoke(addr, entry.Name, entry.Rssi);
+        }
 
         if (!entry.HasTargetService) return;
 
-        DevicesUpdated?.Invoke();
+        bool meaningfulChange = isNewEntry ||
+            !wasTarget ||
+            !string.Equals(previousName, entry.Name, StringComparison.Ordinal) ||
+            Math.Abs(previousRssi - rssi) >= 3;
+
+        if (meaningfulChange)
+        {
+            NotifyDevicesUpdatedThrottled();
+        }
 
         if (!_settings.AutoReconnect ||
             _userRequestedDisconnect ||
@@ -164,17 +528,30 @@ public sealed class BleHotspotClient : IDisposable
             return;
         }
 
+        bool hasResolvedName = !string.IsNullOrWhiteSpace(entry.Name) && entry.Name != "未知设备";
         bool matchesLastMac = _settings.LastDeviceAddress.HasValue && _settings.LastDeviceAddress.Value == addr;
         bool matchesLastName = !string.IsNullOrWhiteSpace(_settings.LastDeviceName) &&
-            !string.IsNullOrWhiteSpace(entry.Name) &&
+            hasResolvedName &&
             string.Equals(entry.Name, _settings.LastDeviceName, StringComparison.OrdinalIgnoreCase);
 
-        if (!matchesLastMac && !matchesLastName) return;
+        if (!matchesLastMac && !matchesLastName)
+        {
+            // Passive filtered scan received our ServiceUuid from an unfamiliar MAC (e.g. Android RPA MAC rotation);
+            // briefly probe with Active scan to fetch ScanResponse LocalName so name-based reconnect can trigger.
+            if (_isBackgroundScan &&
+                !_isActiveProbeScan &&
+                !hasResolvedName &&
+                !string.IsNullOrWhiteSpace(_settings.LastDeviceName))
+            {
+                TryStartBriefActiveProbeScan();
+            }
+            return;
+        }
 
-        if ((DateTime.UtcNow - _lastAutoConnectAttemptUtc).TotalSeconds < 3.0) return;
+        if ((now - _lastAutoConnectAttemptUtc).TotalSeconds < 3.0) return;
         if (Interlocked.CompareExchange(ref _autoConnectInFlight, 1, 0) != 0) return;
 
-        _lastAutoConnectAttemptUtc = DateTime.UtcNow;
+        _lastAutoConnectAttemptUtc = now;
         string targetName = entry.DisplayTitle;
         _ = Task.Run(async () =>
         {
@@ -189,6 +566,93 @@ public sealed class BleHotspotClient : IDisposable
         });
     }
 
+    private void NotifyDevicesUpdatedThrottled()
+    {
+        if (_disposed) return;
+
+        long nowTick = Environment.TickCount64;
+        long lastTick = Interlocked.Read(ref _lastDevicesUpdatedTick);
+        long elapsed = nowTick - lastTick;
+
+        if (elapsed >= DevicesUpdatedThrottleMs)
+        {
+            if (Interlocked.CompareExchange(ref _lastDevicesUpdatedTick, nowTick, lastTick) == lastTick)
+            {
+                Interlocked.Exchange(ref _devicesUpdatePending, 0);
+                DevicesUpdated?.Invoke();
+                return;
+            }
+        }
+
+        if (Interlocked.CompareExchange(ref _devicesUpdatePending, 1, 0) == 0)
+        {
+            int delayMs = (int)Math.Clamp(DevicesUpdatedThrottleMs - elapsed, 50, DevicesUpdatedThrottleMs);
+            try
+            {
+                _devicesUpdatedTimer.Change(delayMs, Timeout.Infinite);
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore during shutdown
+            }
+        }
+    }
+
+    private void OnDevicesUpdatedTimerTick(object? state)
+    {
+        if (_disposed) return;
+        if (Interlocked.Exchange(ref _devicesUpdatePending, 0) == 0) return;
+
+        Interlocked.Exchange(ref _lastDevicesUpdatedTick, Environment.TickCount64);
+        DevicesUpdated?.Invoke();
+    }
+
+    private void PruneSeenDevicesIfNeeded(DateTime nowUtc, bool force)
+    {
+        long nowTick = Environment.TickCount64;
+        long lastTick = Interlocked.Read(ref _lastSeenPruneTick);
+        bool intervalElapsed = (nowTick - lastTick) >= SeenDevicesPruneIntervalSeconds * 1000L;
+        bool countExceeded = _seenDevices.Count > SeenDevicesPruneCountThreshold;
+
+        if (!force && !intervalElapsed && !countExceeded) return;
+        if (Interlocked.CompareExchange(ref _pruneInFlight, 1, 0) != 0) return;
+
+        try
+        {
+            Interlocked.Exchange(ref _lastSeenPruneTick, nowTick);
+
+            foreach (var kv in _seenDevices)
+            {
+                double ageSec = (nowUtc - kv.Value.LastSeen).TotalSeconds;
+                if (ageSec > SeenDevicesMaxAgeSeconds ||
+                    (!kv.Value.HasTargetService && ageSec > NonTargetMaxAgeSeconds))
+                {
+                    _seenDevices.TryRemove(kv.Key, out _);
+                }
+            }
+
+            if (_seenDevices.Count > SeenDevicesMaxEntries)
+            {
+                int toRemove = _seenDevices.Count - SeenDevicesMaxEntries;
+                var victims = _seenDevices
+                    .OrderBy(kv => kv.Value.HasTargetService)
+                    .ThenBy(kv => kv.Value.LastSeen)
+                    .Take(toRemove)
+                    .Select(kv => kv.Key)
+                    .ToList();
+
+                foreach (ulong key in victims)
+                {
+                    _seenDevices.TryRemove(key, out _);
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _pruneInFlight, 0);
+        }
+    }
+
     public Task ConnectAsync(ulong address, string? displayName = null) =>
         ConnectAsync(address, displayName, isAutoReconnect: false);
 
@@ -198,6 +662,7 @@ public sealed class BleHotspotClient : IDisposable
         if (!isAutoReconnect)
         {
             _userRequestedDisconnect = false;
+            Interlocked.Exchange(ref _consecutiveAutoReconnectFailures, 0);
         }
         else if (_userRequestedDisconnect)
         {
@@ -352,6 +817,8 @@ public sealed class BleHotspotClient : IDisposable
             }
 
             ConnectionState = BleConnectionState.Connected;
+            Interlocked.Exchange(ref _consecutiveAutoReconnectFailures, 0);
+            CancelScheduledReconnectScan();
             _lastStatusActivityUtc = DateTime.UtcNow;
             _settings.LastDeviceAddress = address;
             _settings.LastDeviceName = ConnectedDeviceName;
@@ -370,15 +837,34 @@ public sealed class BleHotspotClient : IDisposable
             }
             Log($"连接失败: {ex.Message}");
             await DisconnectInternalAsync(skipRemoteUnsubscribe: true).ConfigureAwait(false);
-            if (!isAutoReconnect && _settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
+            if (_settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
             {
-                ScheduleReconnectScan(1500);
+                int delayMs;
+                if (isAutoReconnect)
+                {
+                    int attempt = Interlocked.Increment(ref _consecutiveAutoReconnectFailures);
+                    int idx = Math.Clamp(attempt - 1, 0, AutoReconnectBackoffMs.Length - 1);
+                    delayMs = AutoReconnectBackoffMs[idx];
+                }
+                else
+                {
+                    Interlocked.Exchange(ref _consecutiveAutoReconnectFailures, 0);
+                    delayMs = 1500;
+                }
+                ScheduleReconnectScan(delayMs);
             }
             return false;
         }
         finally
         {
-            _connectLock.Release();
+            try
+            {
+                _connectLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Ignore if disposed during shutdown
+            }
         }
     }
 
@@ -546,10 +1032,12 @@ public sealed class BleHotspotClient : IDisposable
                     if (ConnectionState != BleConnectionState.Disconnected || _disposed || _userRequestedDisconnect)
                         return;
 
-                    // Fast path: try direct link-layer reconnect to known address before active scan
+                    // Fast path: try direct link-layer reconnect to known address before passive scan
+                    bool attemptedDirectReconnect = false;
                     bool reconnected = false;
                     if (lastAddr.HasValue && Interlocked.CompareExchange(ref _autoConnectInFlight, 1, 0) == 0)
                     {
+                        attemptedDirectReconnect = true;
                         try
                         {
                             _lastAutoConnectAttemptUtc = DateTime.UtcNow;
@@ -562,10 +1050,16 @@ public sealed class BleHotspotClient : IDisposable
                         }
                     }
 
-                    // Fallback: start active scan (handles RPA MAC address rotation by DeviceName + ServiceUuid)
-                    if (!reconnected && ConnectionState == BleConnectionState.Disconnected && !_disposed && !_userRequestedDisconnect)
+                    // If direct reconnect wasn't attempted (no known address or already in flight),
+                    // start low-power passive background reconnect scan directly.
+                    // Note: when attemptedDirectReconnect failed, ConnectAsync already scheduled backoff scan.
+                    if (!reconnected &&
+                        !attemptedDirectReconnect &&
+                        ConnectionState == BleConnectionState.Disconnected &&
+                        !_disposed &&
+                        !_userRequestedDisconnect)
                     {
-                        StartScan();
+                        StartBackgroundReconnectScan();
                     }
                 }
             }
@@ -576,16 +1070,63 @@ public sealed class BleHotspotClient : IDisposable
         });
     }
 
+    private void CancelScheduledReconnectScan()
+    {
+        var cts = Interlocked.Exchange(ref _reconnectScanCts, null);
+        if (cts is not null)
+        {
+            try
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+            catch
+            {
+                // Ignore
+            }
+        }
+    }
+
     private void ScheduleReconnectScan(int delayMs)
     {
+        if (_disposed || _userRequestedDisconnect || !_settings.AutoReconnect) return;
+
+        var cts = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _reconnectScanCts, cts);
+        if (prev is not null)
+        {
+            try
+            {
+                prev.Cancel();
+                prev.Dispose();
+            }
+            catch
+            {
+                // Ignore
+            }
+        }
+
+        var token = cts.Token;
         _ = Task.Run(async () =>
         {
-            await Task.Delay(delayMs).ConfigureAwait(false);
-            if (!_disposed && !_userRequestedDisconnect && ConnectionState == BleConnectionState.Disconnected)
+            try
             {
-                StartScan();
+                await Task.Delay(delayMs, token).ConfigureAwait(false);
+                if (!token.IsCancellationRequested &&
+                    !_disposed &&
+                    !_userRequestedDisconnect &&
+                    _settings.AutoReconnect &&
+                    ConnectionState == BleConnectionState.Disconnected &&
+                    !IsScanning)
+                {
+                    StartBackgroundReconnectScan();
+                }
             }
-        });
+            catch (OperationCanceledException)
+            {
+                // Cancelled intentionally
+            }
+        }, token);
     }
 
     /// <summary>
@@ -724,7 +1265,7 @@ public sealed class BleHotspotClient : IDisposable
 
             foreach (var chunk in chunks)
             {
-                var writer = new DataWriter();
+                using var writer = new DataWriter();
                 writer.WriteBytes(chunk);
                 var res = await _eventDownChar.WriteValueAsync(writer.DetachBuffer(), writeOption)
                     .AsTask()
@@ -775,7 +1316,7 @@ public sealed class BleHotspotClient : IDisposable
 
         try
         {
-            var writer = new DataWriter();
+            using var writer = new DataWriter();
             writer.WriteByte((byte)command);
             var writeOption = _commandChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
                 ? GattWriteOption.WriteWithoutResponse
@@ -816,9 +1357,33 @@ public sealed class BleHotspotClient : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+
+        CancelScheduledReconnectScan();
         StopScan();
-        DisconnectInternalAsync(skipRemoteUnsubscribe: true).GetAwaiter().GetResult();
-        _connectLock.Dispose();
-        _eventWriteLock.Dispose();
+        StopStatusKeepAlive();
+
+        try
+        {
+            _devicesUpdatedTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            _devicesUpdatedTimer.Dispose();
+        }
+        catch
+        {
+            // Ignore
+        }
+
+        // Run cleanup on a ThreadPool thread with bounded timeout to avoid UI-thread deadlock on exit
+        try
+        {
+            Task.Run(() => DisconnectInternalAsync(skipRemoteUnsubscribe: true))
+                .Wait(TimeSpan.FromMilliseconds(1500));
+        }
+        catch
+        {
+            // Ignore shutdown timeouts/errors
+        }
+
+        try { _connectLock.Dispose(); } catch { }
+        try { _eventWriteLock.Dispose(); } catch { }
     }
 }

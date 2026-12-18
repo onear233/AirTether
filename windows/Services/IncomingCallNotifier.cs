@@ -9,6 +9,7 @@ using System.Security;
 using System.Text.Json;
 using AirTether.Models;
 using Windows.Data.Xml.Dom;
+using Windows.Foundation;
 using Windows.UI.Notifications;
 
 namespace AirTether.Services;
@@ -21,6 +22,8 @@ public sealed class IncomingCallNotifier
 
     private readonly BleHotspotClient _client;
     private readonly string _avatarPath;
+    private ToastNotifier? _toastNotifier;
+    private Action? _detachActiveCallToast;
     private bool _toastRegistered;
     private string _lastRingingNumber = "";
 
@@ -97,7 +100,8 @@ public sealed class IncomingCallNotifier
                 Group = ToastGroup
             };
 
-            toast.Activated += async (_, args) =>
+            Interlocked.Exchange(ref _detachActiveCallToast, null)?.Invoke();
+            _detachActiveCallToast = AttachToastHandlers(toast, async (_, args) =>
             {
                 if (args is ToastActivatedEventArgs activatedArgs)
                 {
@@ -111,9 +115,9 @@ public sealed class IncomingCallNotifier
                         await _client.SendCommandAsync(BleCommand.CallSilence);
                     }
                 }
-            };
+            }, detachOnActivate: false);
 
-            ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+            GetToastNotifier().Show(toast);
         }
         catch
         {
@@ -123,6 +127,7 @@ public sealed class IncomingCallNotifier
 
     public void DismissCallToast()
     {
+        Interlocked.Exchange(ref _detachActiveCallToast, null)?.Invoke();
         try
         {
             ToastNotificationManager.History.Remove(ToastTag, ToastGroup, AppId);
@@ -161,7 +166,7 @@ public sealed class IncomingCallNotifier
             var xmlDoc = new XmlDocument();
             xmlDoc.LoadXml(xmlString);
             var toast = new ToastNotification(xmlDoc);
-            toast.Activated += async (_, args) =>
+            AttachToastHandlers(toast, async (_, args) =>
             {
                 if (args is ToastActivatedEventArgs act &&
                     act.Arguments.Contains("action=dismiss_notif", StringComparison.Ordinal) &&
@@ -170,9 +175,9 @@ public sealed class IncomingCallNotifier
                     string json = JsonSerializer.Serialize(new { t = "notif_dismiss", key = notifKey });
                     await _client.SendEventJsonAsync(json);
                 }
-            };
+            }, detachOnActivate: true);
 
-            ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+            GetToastNotifier().Show(toast);
         }
         catch
         {
@@ -203,7 +208,7 @@ public sealed class IncomingCallNotifier
 
             var xmlDoc = new XmlDocument();
             xmlDoc.LoadXml(xmlString);
-            ToastNotificationManager.CreateToastNotifier(AppId).Show(new ToastNotification(xmlDoc));
+            GetToastNotifier().Show(new ToastNotification(xmlDoc));
         }
         catch
         {
@@ -243,7 +248,7 @@ public sealed class IncomingCallNotifier
             var toast = new ToastNotification(xmlDoc);
             if (isUrl)
             {
-                toast.Activated += (_, _) =>
+                AttachToastHandlers(toast, (_, _) =>
                 {
                     try
                     {
@@ -253,9 +258,9 @@ public sealed class IncomingCallNotifier
                     {
                         // Ignore
                     }
-                };
+                }, detachOnActivate: true);
             }
-            ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+            GetToastNotifier().Show(toast);
         }
         catch
         {
@@ -292,7 +297,7 @@ public sealed class IncomingCallNotifier
             var toast = new ToastNotification(xmlDoc);
             if (!string.IsNullOrWhiteSpace(folderToOpen))
             {
-                toast.Activated += (_, _) =>
+                AttachToastHandlers(toast, (_, _) =>
                 {
                     try
                     {
@@ -302,14 +307,61 @@ public sealed class IncomingCallNotifier
                     {
                         // Ignore
                     }
-                };
+                }, detachOnActivate: true);
             }
-            ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+            GetToastNotifier().Show(toast);
         }
         catch
         {
             // Ignore
         }
+    }
+
+    private ToastNotifier GetToastNotifier()
+    {
+        return _toastNotifier ??= ToastNotificationManager.CreateToastNotifier(AppId);
+    }
+
+    private static Action AttachToastHandlers(
+        ToastNotification toast,
+        TypedEventHandler<ToastNotification, object> onActivated,
+        bool detachOnActivate)
+    {
+        int detached = 0;
+        TypedEventHandler<ToastNotification, object>? activatedWrapper = null;
+        TypedEventHandler<ToastNotification, ToastDismissedEventArgs>? onDismissed = null;
+        TypedEventHandler<ToastNotification, ToastFailedEventArgs>? onFailed = null;
+
+        void Detach()
+        {
+            if (Interlocked.Exchange(ref detached, 1) != 0) return;
+            try
+            {
+                if (activatedWrapper is not null) toast.Activated -= activatedWrapper;
+                if (onDismissed is not null) toast.Dismissed -= onDismissed;
+                if (onFailed is not null) toast.Failed -= onFailed;
+            }
+            catch
+            {
+                // Ignore if WinRT object is already torn down
+            }
+        }
+
+        activatedWrapper = (sender, args) =>
+        {
+            if (detachOnActivate)
+            {
+                Detach();
+            }
+            onActivated(sender, args);
+        };
+        onDismissed = (_, _) => Detach();
+        onFailed = (_, _) => Detach();
+
+        toast.Activated += activatedWrapper;
+        toast.Dismissed += onDismissed;
+        toast.Failed += onFailed;
+        return Detach;
     }
 
     private void EnsureRegistered()
@@ -374,27 +426,44 @@ public sealed class IncomingCallNotifier
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "Microsoft", "Windows", "Start Menu", "Programs", "AirTether.lnk");
 
-            var shellLink = (IShellLinkW)new CShellLink();
-            shellLink.SetPath(exePath);
-            shellLink.SetWorkingDirectory(Path.GetDirectoryName(exePath) ?? "");
-            shellLink.SetIconLocation(exePath, 0);
+            if (File.Exists(shortcutPath) && IsShortcutUpToDate(shortcutPath, exePath))
+            {
+                return true;
+            }
 
-            var propStore = (IPropertyStore)shellLink;
-            var key = new PropertyKey(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5); // System.AppUserModel.ID
-            var propVar = new PropVariant(AppId);
+            object? shellLinkObj = null;
             try
             {
-                propStore.SetValue(ref key, ref propVar);
-                propStore.Commit();
+                shellLinkObj = new CShellLink();
+                var shellLink = (IShellLinkW)shellLinkObj;
+                shellLink.SetPath(exePath);
+                shellLink.SetWorkingDirectory(Path.GetDirectoryName(exePath) ?? "");
+                shellLink.SetIconLocation(exePath, 0);
+
+                var propStore = (IPropertyStore)shellLinkObj;
+                var key = new PropertyKey(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5); // System.AppUserModel.ID
+                var propVar = new PropVariant(AppId);
+                try
+                {
+                    propStore.SetValue(ref key, ref propVar);
+                    propStore.Commit();
+                }
+                finally
+                {
+                    propVar.Dispose();
+                }
+
+                var persistFile = (IPersistFile)shellLinkObj;
+                persistFile.Save(shortcutPath, true);
+                return true;
             }
             finally
             {
-                propVar.Dispose();
+                if (shellLinkObj is not null)
+                {
+                    Marshal.FinalReleaseComObject(shellLinkObj);
+                }
             }
-
-            var persistFile = (IPersistFile)shellLink;
-            persistFile.Save(shortcutPath, true);
-            return true;
         }
         catch
         {
@@ -402,8 +471,59 @@ public sealed class IncomingCallNotifier
         }
     }
 
+    private static bool IsShortcutUpToDate(string shortcutPath, string expectedExePath)
+    {
+        object? shellLinkObj = null;
+        try
+        {
+            shellLinkObj = new CShellLink();
+            var persistFile = (IPersistFile)shellLinkObj;
+            persistFile.Load(shortcutPath, 0); // STGM_READ
+
+            var shellLink = (IShellLinkW)shellLinkObj;
+            var pathBuf = new System.Text.StringBuilder(260);
+            shellLink.GetPath(pathBuf, pathBuf.Capacity, IntPtr.Zero, 0);
+            string existingTarget = pathBuf.ToString();
+            if (string.IsNullOrWhiteSpace(existingTarget)) return false;
+
+            string normalizedExisting = Path.GetFullPath(existingTarget);
+            string normalizedExpected = Path.GetFullPath(expectedExePath);
+            if (!string.Equals(normalizedExisting, normalizedExpected, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var propStore = (IPropertyStore)shellLinkObj;
+            var key = new PropertyKey(new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), 5); // System.AppUserModel.ID
+            propStore.GetValue(ref key, out var existingProp);
+            try
+            {
+                string? existingAppId = existingProp.GetString();
+                return string.Equals(existingAppId, AppId, StringComparison.Ordinal);
+            }
+            finally
+            {
+                existingProp.Dispose();
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (shellLinkObj is not null)
+            {
+                Marshal.FinalReleaseComObject(shellLinkObj);
+            }
+        }
+    }
+
     [DllImport("shell32.dll", SetLastError = true)]
     private static extern int SetCurrentProcessExplicitAppUserModelID([MarshalAs(UnmanagedType.LPWStr)] string appId);
+
+    [DllImport("ole32.dll")]
+    private static extern int PropVariantClear(ref PropVariant pvar);
 
     [ComImport, Guid("00021401-0000-0000-C000-000000000046")]
     private class CShellLink { }
@@ -454,23 +574,33 @@ public sealed class IncomingCallNotifier
         }
     }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [StructLayout(LayoutKind.Explicit, Size = 24)]
     private struct PropVariant : IDisposable
     {
+        private const ushort VtLpWstr = 31;
+
         [FieldOffset(0)] private ushort vt;
         [FieldOffset(8)] private IntPtr pwszVal;
 
         public PropVariant(string value)
         {
-            vt = 31; // VT_LPWSTR
+            vt = VtLpWstr;
             pwszVal = Marshal.StringToCoTaskMemUni(value);
+        }
+
+        public readonly string? GetString()
+        {
+            return vt == VtLpWstr && pwszVal != IntPtr.Zero
+                ? Marshal.PtrToStringUni(pwszVal)
+                : null;
         }
 
         public void Dispose()
         {
-            if (pwszVal != IntPtr.Zero)
+            if (vt != 0 || pwszVal != IntPtr.Zero)
             {
-                Marshal.FreeCoTaskMem(pwszVal);
+                _ = PropVariantClear(ref this);
+                vt = 0;
                 pwszVal = IntPtr.Zero;
             }
         }

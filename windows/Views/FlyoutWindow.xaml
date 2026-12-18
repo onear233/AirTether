@@ -185,7 +185,7 @@
                         <ui:ProgressRing x:Name="ProgressHotspot"
                                          Width="16"
                                          Height="16"
-                                         IsIndeterminate="True"
+                                         IsIndeterminate="False"
                                          Margin="0,0,8,0"
                                          Visibility="Collapsed"/>
                         <Border x:Name="BdHotspotPill"
@@ -292,7 +292,7 @@
                         <ui:ProgressRing x:Name="RingScan"
                                          Width="13"
                                          Height="13"
-                                         IsIndeterminate="True"
+                                         IsIndeterminate="False"
                                          Margin="0,0,6,0"
                                          Visibility="Collapsed"/>
                         <TextBlock x:Name="TbScanLabel"
@@ -394,7 +394,7 @@
                         <ui:ProgressRing x:Name="RingEmptyScan"
                                          Width="18"
                                          Height="18"
-                                         IsIndeterminate="True"
+                                         IsIndeterminate="False"
                                          HorizontalAlignment="Center"
                                          Margin="0,0,0,8"
                                          Visibility="Collapsed"/>

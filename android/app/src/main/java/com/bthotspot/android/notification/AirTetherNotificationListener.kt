@@ -12,6 +12,7 @@ import org.json.JSONObject
 object NotificationMirrorPrefs {
     private const val PREFS_NAME = "bt_hotspot_prefs"
     private const val KEY_ENABLED = "notif_mirror_enabled"
+    private const val KEY_OTP_ENABLED = "otp_sync_enabled"
     private const val KEY_WHITELIST = "notif_mirror_whitelist"
 
     private val DEFAULT_WHITELIST = setOf(
@@ -32,6 +33,16 @@ object NotificationMirrorPrefs {
     fun setEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_ENABLED, enabled).apply()
+    }
+
+    fun isOtpSyncEnabled(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_OTP_ENABLED, true)
+    }
+
+    fun setOtpSyncEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_OTP_ENABLED, enabled).apply()
     }
 
     fun getWhitelist(context: Context): Set<String> {
@@ -73,7 +84,7 @@ class AirTetherNotificationListener : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         instance = this
-        ServiceStateHolder.addLog("通知镜像监听服务已连接")
+        ServiceStateHolder.addLog("通知与验证码监听服务已连接")
     }
 
     override fun onListenerDisconnected() {
@@ -85,18 +96,13 @@ class AirTetherNotificationListener : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        if (!NotificationMirrorPrefs.isEnabled(this)) return
 
         val pkg = sbn.packageName ?: return
         if (pkg == packageName) return
 
         val notification = sbn.notification ?: return
-        // Skip ongoing notifications and group summaries
         if ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         if ((notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
-
-        val whitelist = NotificationMirrorPrefs.getWhitelist(this)
-        if (!whitelist.contains(pkg)) return
 
         val extras = notification.extras ?: return
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
@@ -108,6 +114,27 @@ class AirTetherNotificationListener : NotificationListenerService() {
             val appInfo = packageManager.getApplicationInfo(pkg, 0)
             packageManager.getApplicationLabel(appInfo).toString()
         }.getOrDefault(pkg)
+
+        // 1. OTP extraction works across all SMS & apps (no whitelist required)
+        if (NotificationMirrorPrefs.isOtpSyncEnabled(this)) {
+            val otp = OtpExtractor.extract(title, text)
+            if (otp != null) {
+                val otpJson = JSONObject().apply {
+                    put("t", "otp")
+                    put("code", otp)
+                    put("app", appName.take(32))
+                    put("preview", text.ifBlank { title }.take(140))
+                }.toString()
+                ServiceStateHolder.addLog("识别到验证码 $otp ($appName)，已推送至电脑剪贴板")
+                onMirrorJsonReady?.invoke(otpJson)
+                return
+            }
+        }
+
+        // 2. Whitelisted notification mirroring
+        if (!NotificationMirrorPrefs.isEnabled(this)) return
+        val whitelist = NotificationMirrorPrefs.getWhitelist(this)
+        if (!whitelist.contains(pkg)) return
 
         val json = JSONObject().apply {
             put("t", "notif")

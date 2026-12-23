@@ -4,8 +4,8 @@
                  xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
                  Title="AirTether 设置"
                  Icon="pack://application:,,,/Assets/AirTether.ico"
-                 Width="640"
-                 Height="520"
+                 Width="660"
+                 Height="540"
                  WindowStartupLocation="CenterScreen"
                  WindowBackdropType="Mica"
                  WindowCornerPreference="Round"
@@ -78,7 +78,7 @@
                             <ui:CardControl.Header>
                                 <StackPanel>
                                     <ui:TextBlock Text="指定热点 Wi-Fi 名称 (SSID)" FontTypography="BodyStrong"/>
-                                    <ui:TextBlock Text="留空则自动使用手机端 BLE 上报的热点名称"
+                                    <ui:TextBlock Text="留空则自动使用手机上报的热点名称；填写后将优先覆盖手机上报值"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                   FontSize="12"
                                                   TextWrapping="Wrap"
@@ -91,9 +91,35 @@
                                         PlaceholderText="留空自动使用手机 SSID"/>
                         </ui:CardControl>
 
-                        <ui:CardControl Icon="{ui:SymbolIcon CellularData120}">
-                            <ui:CardControl.Header>
-                                <StackPanel>
+                        <ui:CardExpander x:Name="ExpNetworkTrayIcon"
+                                         Icon="{ui:SymbolIcon CellularData120}"
+                                         ContentPadding="16,12">
+                            <ui:CardExpander.Header>
+                                <Grid Margin="0,0,4,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <ui:TextBlock Text="独立显示网络制式托盘图标" FontTypography="BodyStrong"/>
+                                        <ui:TextBlock Text="在任务栏额外显示 5G/4G 文字图标；关闭后仅保留单个信号格托盘图标"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      FontSize="12"
+                                                      TextWrapping="Wrap"
+                                                      Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ui:ToggleSwitch x:Name="ChkShowNetworkTrayIcon"
+                                                     Grid.Column="1"
+                                                     Margin="12,0,8,0"
+                                                     VerticalAlignment="Center"/>
+                                </Grid>
+                            </ui:CardExpander.Header>
+                            <Grid x:Name="RowCustomNetworkText">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <ui:TextBlock Text="托盘网络制式自定义文本" FontTypography="BodyStrong"/>
                                     <ui:TextBlock Text="覆盖任务栏网络图标显示的文字，留空则自动跟随手机"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
@@ -101,12 +127,15 @@
                                                   TextWrapping="Wrap"
                                                   Margin="0,2,0,0"/>
                                 </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:TextBox x:Name="TbCustomNetworkText"
-                                        Width="160"
-                                        MaxLength="8"
-                                        PlaceholderText="留空自动跟随手机"/>
-                        </ui:CardControl>
+                                <ui:TextBox x:Name="TbCustomNetworkText"
+                                            Grid.Column="1"
+                                            Width="170"
+                                            MaxLength="8"
+                                            Margin="12,0,0,0"
+                                            VerticalAlignment="Center"
+                                            PlaceholderText="留空自动跟随手机"/>
+                            </Grid>
+                        </ui:CardExpander>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
@@ -121,6 +150,28 @@
                 </TabItem.Header>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,4,12">
                     <StackPanel>
+                        <ui:InfoBar x:Name="InfoBarPeerCaps"
+                                    Title="手机端协同状态提示"
+                                    Severity="Warning"
+                                    IsClosable="False"
+                                    IsOpen="False"
+                                    Margin="0,0,0,10"/>
+
+                        <ui:CardControl Margin="0,0,0,10"
+                                        Icon="{ui:SymbolIcon Key20}">
+                            <ui:CardControl.Header>
+                                <StackPanel>
+                                    <ui:TextBlock Text="验证码秒传电脑剪贴板" FontTypography="BodyStrong"/>
+                                    <ui:TextBlock Text="自动识别手机短信与通知中的验证码并写入电脑剪贴板，弹出原生提醒"
+                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                  FontSize="12"
+                                                  TextWrapping="Wrap"
+                                                  Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </ui:CardControl.Header>
+                            <ui:ToggleSwitch x:Name="ChkOtpAutoCopy"/>
+                        </ui:CardControl>
+
                         <ui:CardControl Margin="0,0,0,10"
                                         Icon="{ui:SymbolIcon Alert20}">
                             <ui:CardControl.Header>
@@ -152,24 +203,62 @@
                         </ui:CardControl>
 
                         <ui:CardControl Margin="0,0,0,10"
-                                        Icon="{ui:SymbolIcon Battery520}">
+                                        Icon="{ui:SymbolIcon Share20}">
                             <ui:CardControl.Header>
                                 <StackPanel>
-                                    <ui:TextBlock Text="低电量与充满电桌面提醒" FontTypography="BodyStrong"/>
-                                    <ui:TextBlock Text="手机电量低于阈值或充电至 100% 时弹出 Windows 系统通知"
+                                    <ui:TextBlock Text="无网快传文件保存目录" FontTypography="BodyStrong"/>
+                                    <ui:TextBlock x:Name="TbDownloadDirDisplay"
+                                                  Text=""
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                   FontSize="12"
-                                                  TextWrapping="Wrap"
+                                                  TextTrimming="CharacterEllipsis"
                                                   Margin="0,2,0,0"/>
                                 </StackPanel>
                             </ui:CardControl.Header>
-                            <ui:ToggleSwitch x:Name="ChkBatteryAlerts"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <ui:Button x:Name="BtnBrowseDownloadDir"
+                                           Appearance="Secondary"
+                                           Content="更改..."
+                                           Padding="10,5"
+                                           Margin="0,0,6,0"
+                                           Click="BtnBrowseDownloadDir_Click"/>
+                                <ui:Button x:Name="BtnOpenDownloadDir"
+                                           Appearance="Secondary"
+                                           Content="打开"
+                                           Padding="10,5"
+                                           Click="BtnOpenDownloadDir_Click"/>
+                            </StackPanel>
                         </ui:CardControl>
 
-                        <ui:CardControl x:Name="CardLowBattery"
-                                        Icon="{ui:SymbolIcon BatteryCharge20}">
-                            <ui:CardControl.Header>
-                                <StackPanel>
+                        <ui:CardExpander x:Name="ExpBatteryAlerts"
+                                         Icon="{ui:SymbolIcon Battery520}"
+                                         ContentPadding="16,12">
+                            <ui:CardExpander.Header>
+                                <Grid Margin="0,0,4,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <ui:TextBlock Text="低电量与充满电桌面提醒" FontTypography="BodyStrong"/>
+                                        <ui:TextBlock Text="手机电量低于阈值或充电至 100% 时弹出 Windows 系统通知"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      FontSize="12"
+                                                      TextWrapping="Wrap"
+                                                      Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ui:ToggleSwitch x:Name="ChkBatteryAlerts"
+                                                     Grid.Column="1"
+                                                     Margin="12,0,8,0"
+                                                     VerticalAlignment="Center"/>
+                                </Grid>
+                            </ui:CardExpander.Header>
+                            <Grid x:Name="RowLowBattery">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <ui:TextBlock Text="低电量提醒阈值 (%)" FontTypography="BodyStrong"/>
                                     <ui:TextBlock Text="电量降至该百分比及以下时触发桌面提醒（范围 5% ~ 50%）"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
@@ -177,85 +266,159 @@
                                                   TextWrapping="Wrap"
                                                   Margin="0,2,0,0"/>
                                 </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:NumberBox x:Name="NbLowBattery"
-                                          Width="135"
-                                          Minimum="5"
-                                          Maximum="50"
-                                          SmallChange="5"
-                                          MaxDecimalPlaces="0"
-                                          SpinButtonPlacementMode="Inline"/>
-                        </ui:CardControl>
+                                <ui:NumberBox x:Name="NbLowBattery"
+                                              Grid.Column="1"
+                                              Width="135"
+                                              Minimum="5"
+                                              Maximum="50"
+                                              SmallChange="5"
+                                              MaxDecimalPlaces="0"
+                                              Margin="12,0,0,0"
+                                              VerticalAlignment="Center"
+                                              SpinButtonPlacementMode="Inline"/>
+                            </Grid>
+                        </ui:CardExpander>
                     </StackPanel>
                 </ScrollViewer>
             </TabItem>
 
-            <!-- Tab 3: 安全与锁屏 -->
+            <!-- Tab 3: 安全与系统 -->
             <TabItem>
                 <TabItem.Header>
                     <StackPanel Orientation="Horizontal" Margin="2,0">
                         <ui:SymbolIcon Symbol="LockClosed20" FontSize="16" Margin="0,0,7,0"/>
-                        <TextBlock Text="安全与锁屏" VerticalAlignment="Center"/>
+                        <TextBlock Text="安全与系统" VerticalAlignment="Center"/>
                     </StackPanel>
                 </TabItem.Header>
                 <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,4,12">
                     <StackPanel>
+                        <ui:CardExpander x:Name="ExpProximityLock"
+                                         Margin="0,0,0,10"
+                                         Icon="{ui:SymbolIcon LockClosed20}"
+                                         ContentPadding="16,12">
+                            <ui:CardExpander.Header>
+                                <Grid Margin="0,0,4,0">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <ui:TextBlock Text="离开自动锁屏（BLE 近场感应）" FontTypography="BodyStrong"/>
+                                        <ui:TextBlock Text="当手机远离导致蓝牙信号过弱或意外断开连接超时后自动锁定电脑"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      FontSize="12"
+                                                      TextWrapping="Wrap"
+                                                      Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ui:ToggleSwitch x:Name="ChkProximityLock"
+                                                     Grid.Column="1"
+                                                     Margin="12,0,8,0"
+                                                     VerticalAlignment="Center"/>
+                                </Grid>
+                            </ui:CardExpander.Header>
+                            <StackPanel x:Name="PanelProximityOptions">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <ui:TextBlock Text="远离信号阈值 (dBm)" FontTypography="BodyStrong"/>
+                                        <ui:TextBlock Text="RSSI 持续低于该阈值即视为手机远离（范围 -95 ~ -55 dBm）"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      FontSize="12"
+                                                      TextWrapping="Wrap"
+                                                      Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ui:NumberBox x:Name="NbRssiThreshold"
+                                                  Grid.Column="1"
+                                                  Width="135"
+                                                  Minimum="-95"
+                                                  Maximum="-55"
+                                                  SmallChange="5"
+                                                  MaxDecimalPlaces="0"
+                                                  Margin="12,0,0,0"
+                                                  VerticalAlignment="Center"
+                                                  SpinButtonPlacementMode="Inline"/>
+                                </Grid>
+
+                                <Border Height="1"
+                                        Background="{DynamicResource DividerStrokeColorDefaultBrush}"
+                                        Margin="0,12"/>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                        <ui:TextBlock Text="离开锁屏延迟 (秒)" FontTypography="BodyStrong"/>
+                                        <ui:TextBlock Text="持续远离或断连达到该时长后执行锁屏（范围 5 ~ 60 秒）"
+                                                      Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                      FontSize="12"
+                                                      TextWrapping="Wrap"
+                                                      Margin="0,2,0,0"/>
+                                    </StackPanel>
+                                    <ui:NumberBox x:Name="NbLockDelay"
+                                                  Grid.Column="1"
+                                                  Width="135"
+                                                  Minimum="5"
+                                                  Maximum="60"
+                                                  SmallChange="1"
+                                                  MaxDecimalPlaces="0"
+                                                  Margin="12,0,0,0"
+                                                  VerticalAlignment="Center"
+                                                  SpinButtonPlacementMode="Inline"/>
+                                </Grid>
+                            </StackPanel>
+                        </ui:CardExpander>
+
                         <ui:CardControl Margin="0,0,0,10"
-                                        Icon="{ui:SymbolIcon LockClosed20}">
-                            <ui:CardControl.Header>
-                                <StackPanel>
-                                    <ui:TextBlock Text="离开自动锁屏（BLE 近场感应）" FontTypography="BodyStrong"/>
-                                    <ui:TextBlock Text="当手机远离导致蓝牙信号过弱或意外断开连接超时后自动锁定电脑"
-                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                                  FontSize="12"
-                                                  TextWrapping="Wrap"
-                                                  Margin="0,2,0,0"/>
-                                </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:ToggleSwitch x:Name="ChkProximityLock"/>
-                        </ui:CardControl>
-
-                        <ui:CardControl x:Name="CardRssiThreshold"
-                                        Margin="0,0,0,10"
-                                        Icon="{ui:SymbolIcon Wifi120}">
-                            <ui:CardControl.Header>
-                                <StackPanel>
-                                    <ui:TextBlock Text="远离信号阈值 (dBm)" FontTypography="BodyStrong"/>
-                                    <ui:TextBlock Text="RSSI 持续低于该阈值即视为手机远离（范围 -95 ~ -55 dBm）"
-                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                                                  FontSize="12"
-                                                  TextWrapping="Wrap"
-                                                  Margin="0,2,0,0"/>
-                                </StackPanel>
-                            </ui:CardControl.Header>
-                            <ui:NumberBox x:Name="NbRssiThreshold"
-                                          Width="135"
-                                          Minimum="-95"
-                                          Maximum="-55"
-                                          SmallChange="5"
-                                          MaxDecimalPlaces="0"
-                                          SpinButtonPlacementMode="Inline"/>
-                        </ui:CardControl>
-
-                        <ui:CardControl x:Name="CardLockDelay"
                                         Icon="{ui:SymbolIcon Power20}">
                             <ui:CardControl.Header>
                                 <StackPanel>
-                                    <ui:TextBlock Text="离开锁屏延迟 (秒)" FontTypography="BodyStrong"/>
-                                    <ui:TextBlock Text="持续远离或断连达到该时长后执行锁屏（范围 5 ~ 60 秒）"
+                                    <ui:TextBlock Text="开机自动启动" FontTypography="BodyStrong"/>
+                                    <ui:TextBlock Text="登录 Windows 时自动在后台系统托盘运行 AirTether"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                   FontSize="12"
                                                   TextWrapping="Wrap"
                                                   Margin="0,2,0,0"/>
                                 </StackPanel>
                             </ui:CardControl.Header>
-                            <ui:NumberBox x:Name="NbLockDelay"
-                                          Width="135"
-                                          Minimum="5"
-                                          Maximum="60"
-                                          SmallChange="1"
-                                          MaxDecimalPlaces="0"
-                                          SpinButtonPlacementMode="Inline"/>
+                            <ui:ToggleSwitch x:Name="ChkRunAtStartup"/>
+                        </ui:CardControl>
+
+                        <ui:CardControl Margin="0,0,0,10"
+                                        Icon="{ui:SymbolIcon Share20}">
+                            <ui:CardControl.Header>
+                                <StackPanel>
+                                    <ui:TextBlock Text="右键菜单中包含“使用AirTether发送到手机”" FontTypography="BodyStrong"/>
+                                    <ui:TextBlock Text="在文件资源管理器右键任意文件时显示快捷菜单项，快速无网快传到手机"
+                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                  FontSize="12"
+                                                  TextWrapping="Wrap"
+                                                  Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </ui:CardControl.Header>
+                            <ui:ToggleSwitch x:Name="ChkExplorerContextMenu"/>
+                        </ui:CardControl>
+
+                        <ui:CardControl Icon="{ui:SymbolIcon Window20}">
+                            <ui:CardControl.Header>
+                                <StackPanel>
+                                    <ui:TextBlock Text="应用外观主题" FontTypography="BodyStrong"/>
+                                    <ui:TextBlock Text="切换设置窗口的深浅色外观（托盘控制面板始终跟随任务栏主题）"
+                                                  Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                  FontSize="12"
+                                                  TextWrapping="Wrap"
+                                                  Margin="0,2,0,0"/>
+                                </StackPanel>
+                            </ui:CardControl.Header>
+                            <ComboBox x:Name="CmbTheme" Width="140">
+                                <ComboBoxItem Content="跟随系统" Tag="System"/>
+                                <ComboBoxItem Content="浅色模式" Tag="Light"/>
+                                <ComboBoxItem Content="深色模式" Tag="Dark"/>
+                            </ComboBox>
                         </ui:CardControl>
                     </StackPanel>
                 </ScrollViewer>
@@ -292,7 +455,7 @@
                                     <ui:TextBlock Text="AirTether"
                                                   FontTypography="Subtitle"
                                                   FontWeight="SemiBold"/>
-                                    <ui:TextBlock Text="版本 1.0.1  ·  Windows 11 Fluent 桌面协同端"
+                                    <ui:TextBlock Text="版本 1.1.0  ·  Windows 11 Fluent 桌面协同端"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                   FontSize="12.5"
                                                   Margin="0,3,0,0"/>
@@ -308,7 +471,7 @@
                         <ui:Card>
                             <StackPanel>
                                 <ui:TextBlock Text="界面与系统集成" FontTypography="BodyStrong"/>
-                                <ui:TextBlock Text="托盘图标与控制面板基于 WPF-UI Fluent Design 构建，自动适配 Windows 11 深色/浅色模式与系统强调色。"
+                                <ui:TextBlock Text="托盘图标与控制面板基于 WPF-UI Fluent Design 构建，支持跟随系统或手动覆盖深浅色主题与系统强调色。"
                                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                               FontSize="12"
                                               TextWrapping="Wrap"
@@ -320,42 +483,16 @@
             </TabItem>
         </TabControl>
 
-        <!-- Bottom Action Bar -->
+        <!-- Slim Immediate-Save Footer -->
         <Border Grid.Row="2"
                 BorderThickness="0,1,0,0"
                 BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
                 Background="Transparent"
-                Padding="20,12">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <ui:TextBlock Grid.Column="0"
-                              Text="AirTether v1.0.1"
-                              Foreground="{DynamicResource TextFillColorTertiaryBrush}"
-                              FontSize="12"
-                              VerticalAlignment="Center"/>
-
-                <ui:Button x:Name="BtnCancel"
-                           Grid.Column="1"
-                           Appearance="Secondary"
-                           Content="取消"
-                           IsCancel="True"
-                           Padding="18,6"
-                           Margin="0,0,8,0"
-                           Click="BtnCancel_Click"/>
-
-                <ui:Button x:Name="BtnSave"
-                           Grid.Column="2"
-                           Appearance="Primary"
-                           Content="保存"
-                           IsDefault="True"
-                           Padding="20,6"
-                           Click="BtnSave_Click"/>
-            </Grid>
+                Padding="20,10">
+            <ui:TextBlock Text="所有更改均自动即时保存  ·  AirTether v1.1.0"
+                          Foreground="{DynamicResource TextFillColorTertiaryBrush}"
+                          FontSize="12"
+                          VerticalAlignment="Center"/>
         </Border>
     </Grid>
 </ui:FluentWindow>

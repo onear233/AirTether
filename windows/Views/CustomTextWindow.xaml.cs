@@ -1,5 +1,4 @@
 using System.Windows;
-using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
 
 namespace AirTether.Views;
@@ -11,7 +10,6 @@ public partial class CustomTextWindow : FluentWindow
     public CustomTextWindow(string currentText)
     {
         InitializeComponent();
-        SystemThemeWatcher.Watch(this, WindowBackdropType.Mica, true);
 
         ResultText = currentText;
         TbCustomText.Text = currentText;

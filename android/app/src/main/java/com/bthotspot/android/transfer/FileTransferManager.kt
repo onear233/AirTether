@@ -7,7 +7,9 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import com.bthotspot.android.ble.ServiceStateHolder
+import com.bthotspot.android.ble.TransferUiState
 import com.bthotspot.android.hotspot.HotspotController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -73,6 +75,9 @@ class FileTransferManager(
 
         if (!hsOn && localIp == null) {
             ServiceStateHolder.addLog("无网快传：自动开启手机热点...")
+            ServiceStateHolder.setTransferState(
+                TransferUiState(active = true, title = "准备发送: $fileName", detail = "1/2 正在开启热点...", indeterminate = true)
+            )
             val res = hotspotController.setHotspotEnabled(true)
             if (res.success) {
                 autoEnabledHotspotForTransfer = true
@@ -101,6 +106,9 @@ class FileTransferManager(
         val port = server.localPort
 
         ServiceStateHolder.addLog("快传服务已就绪: http://$ip:$port ($fileName)")
+        ServiceStateHolder.setTransferState(
+            TransferUiState(active = true, title = "发送: $fileName", detail = "等待电脑接收...", indeterminate = true)
+        )
 
         // Serve file in background thread (allows retries from PC within 2 minutes)
         Thread {
@@ -166,13 +174,31 @@ class FileTransferManager(
 
                     input.use { stream ->
                         val buf = ByteArray(32 * 1024)
+                        var totalSent = 0L
+                        var lastReportMs = 0L
                         while (true) {
                             val read = stream.read(buf)
                             if (read <= 0) break
                             out.write(buf, 0, read)
+                            totalSent += read
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastReportMs >= 120L) {
+                                lastReportMs = nowMs
+                                if (fileSize > 0) {
+                                    val pct = ((totalSent * 100L) / fileSize).toInt().coerceIn(0, 100)
+                                    ServiceStateHolder.setTransferState(
+                                        TransferUiState(active = true, title = "正在发送: $fileName", detail = "$pct%", progress = pct, indeterminate = false)
+                                    )
+                                } else {
+                                    ServiceStateHolder.setTransferState(
+                                        TransferUiState(active = true, title = "正在发送: $fileName", detail = formatBytes(totalSent), indeterminate = true)
+                                    )
+                                }
+                            }
                         }
                     }
                     out.flush()
+                    ServiceStateHolder.setTransferState(TransferUiState(active = false))
                     ServiceStateHolder.addLog("文件已发送到电脑: $fileName")
                 }
             }
@@ -195,6 +221,9 @@ class FileTransferManager(
         val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "airtether_file.bin" }
         val urlStr = "http://$ip:$port/file?token=$token"
         ServiceStateHolder.addLog("开始接收电脑文件: $safeName ($ip:$port)")
+        ServiceStateHolder.setTransferState(
+            TransferUiState(active = true, title = "正在接收: $safeName", detail = "连接电脑中...", indeterminate = true)
+        )
 
         var lastErr = "无法连接到电脑"
         for (attempt in 1..6) {
@@ -205,8 +234,10 @@ class FileTransferManager(
                     requestMethod = "GET"
                 }
                 if (conn.responseCode == 200) {
-                    val savedPath = saveStreamToDownloads(safeName, BufferedInputStream(conn.inputStream))
+                    val expectedLen = conn.contentLengthLong
+                    val savedPath = saveStreamToDownloads(safeName, BufferedInputStream(conn.inputStream), expectedLen)
                     conn.disconnect()
+                    ServiceStateHolder.setTransferState(TransferUiState(active = false))
                     ServiceStateHolder.addLog("已保存电脑文件: $savedPath")
                     return@withContext true to savedPath
                 } else {
@@ -218,11 +249,12 @@ class FileTransferManager(
             }
             delay(1500)
         }
+        ServiceStateHolder.setTransferState(TransferUiState(active = false))
         ServiceStateHolder.addLog("接收电脑文件失败: $lastErr")
         false to lastErr
     }
 
-    private fun saveStreamToDownloads(fileName: String, input: BufferedInputStream): String {
+    private fun saveStreamToDownloads(fileName: String, input: BufferedInputStream, expectedSize: Long): String {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, fileName)
@@ -233,7 +265,7 @@ class FileTransferManager(
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
                 resolver.openOutputStream(uri)?.use { out ->
-                    copyStream(input, out)
+                    copyStream(input, out, fileName, expectedSize)
                 }
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
@@ -249,28 +281,60 @@ class FileTransferManager(
         if (!dir.exists()) dir.mkdirs()
         val dest = File(dir, fileName)
         FileOutputStream(dest).use { out ->
-            copyStream(input, out)
+            copyStream(input, out, fileName, expectedSize)
         }
         return dest.absolutePath
     }
 
-    private fun copyStream(input: BufferedInputStream, output: OutputStream) {
+    private fun copyStream(input: BufferedInputStream, output: OutputStream, fileName: String, expectedSize: Long) {
         input.use { src ->
             val buf = ByteArray(32 * 1024)
+            var totalRead = 0L
+            var lastReportMs = 0L
             while (true) {
                 val read = src.read(buf)
                 if (read <= 0) break
                 output.write(buf, 0, read)
+                totalRead += read
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastReportMs >= 120L) {
+                    lastReportMs = nowMs
+                    if (expectedSize > 0) {
+                        val pct = ((totalRead * 100L) / expectedSize).toInt().coerceIn(0, 100)
+                        ServiceStateHolder.setTransferState(
+                            TransferUiState(active = true, title = "正在接收: $fileName", detail = "$pct%", progress = pct, indeterminate = false)
+                        )
+                    } else {
+                        ServiceStateHolder.setTransferState(
+                            TransferUiState(active = true, title = "正在接收: $fileName", detail = formatBytes(totalRead), indeterminate = true)
+                        )
+                    }
+                }
             }
             output.flush()
         }
     }
 
-    suspend fun onTransferCompletedByPc() {
+    private fun formatBytes(bytes: Long): String {
+        if (bytes < 1024) return "$bytes B"
+        if (bytes < 1024 * 1024) return String.format("%.1f KB", bytes / 1024.0)
+        return String.format("%.2f MB", bytes / (1024.0 * 1024.0))
+    }
+
+    suspend fun onTransferCompletedByPc(hasMoreQueued: Boolean = false) {
+        stopServer()
+        if (!hasMoreQueued && autoEnabledHotspotForTransfer) {
+            autoEnabledHotspotForTransfer = false
+            ServiceStateHolder.addLog("快传完成，自动关闭临时热点")
+            hotspotController.setHotspotEnabled(false)
+        }
+    }
+
+    suspend fun finishBatchCleanup() {
         stopServer()
         if (autoEnabledHotspotForTransfer) {
             autoEnabledHotspotForTransfer = false
-            ServiceStateHolder.addLog("快传完成，自动关闭临时热点")
+            ServiceStateHolder.addLog("批量快传完成，自动关闭临时热点")
             hotspotController.setHotspotEnabled(false)
         }
     }
@@ -278,19 +342,33 @@ class FileTransferManager(
     fun stopServer() {
         runCatching { activeServer?.close() }
         activeServer = null
+        ServiceStateHolder.setTransferState(TransferUiState(active = false))
     }
 
     private fun queryFileMeta(uri: Uri): Pair<String, Long> {
-        var name = "file_${System.currentTimeMillis()}"
+        var name = ""
         var size = -1L
         runCatching {
             appContext.contentResolver.query(uri, null, null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
                     val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) name = c.getString(nameIdx) ?: name
-                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+                    if (nameIdx >= 0) name = c.getString(nameIdx)?.trim().orEmpty()
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
                 }
+            }
+        }
+        if (name.isBlank()) {
+            name = uri.lastPathSegment?.substringAfterLast('/')?.trim().orEmpty()
+        }
+        if (name.isBlank()) {
+            name = "airtether_${System.currentTimeMillis()}"
+        }
+        if (!name.contains('.')) {
+            val mime = runCatching { appContext.contentResolver.getType(uri) }.getOrNull()
+            val ext = if (!mime.isNullOrBlank()) MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) else null
+            if (!ext.isNullOrBlank()) {
+                name = "$name.$ext"
             }
         }
         return name to size

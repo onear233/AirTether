@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -23,9 +24,11 @@ public sealed class FileTransferService : IDisposable
 
     private TcpListener? _activeListener;
     private CancellationTokenSource? _serveCts;
-    private readonly string _downloadDir;
+    private CancellationTokenSource? _transferCts;
+    private TaskCompletionSource<bool>? _outgoingCompletionTcs;
 
     public event Action<string>? StatusChanged;
+    public event Action<FileTransferProgress>? ProgressChanged;
 
     public FileTransferService(
         BleHotspotClient client,
@@ -39,9 +42,15 @@ public sealed class FileTransferService : IDisposable
         _wifiConnector = wifiConnector;
         _notifier = notifier;
         _resolveTargetSsid = resolveTargetSsid;
+    }
 
-        string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        _downloadDir = Path.Combine(userProfile, "Downloads", "AirTether");
+    public void CancelActiveTransfer()
+    {
+        try { _transferCts?.Cancel(); } catch { }
+        Interlocked.Exchange(ref _outgoingCompletionTcs, null)?.TrySetResult(false);
+        StopServer();
+        ProgressChanged?.Invoke(new FileTransferProgress(false));
+        StatusChanged?.Invoke("已取消文件快传");
     }
 
     /// <summary>
@@ -49,59 +58,110 @@ public sealed class FileTransferService : IDisposable
     /// </summary>
     public void HandleIncomingTransferOffer(string ip, int port, string token, string fileName, long fileSize, bool needHotspot)
     {
+        try { _transferCts?.Cancel(); } catch { }
+        try { _transferCts?.Dispose(); } catch { }
+        var cts = new CancellationTokenSource();
+        _transferCts = cts;
+        var ct = cts.Token;
+
         _ = Task.Run(async () =>
         {
             string safeName = SanitizeFileName(fileName);
-            Directory.CreateDirectory(_downloadDir);
-            string destPath = GetUniquePath(Path.Combine(_downloadDir, safeName));
+            string downloadDir = _settings.GetEffectiveDownloadDirectory();
+            Directory.CreateDirectory(downloadDir);
+            string destPath = GetUniquePath(Path.Combine(downloadDir, safeName));
 
             string sizeText = FormatFileSize(fileSize);
             StatusChanged?.Invoke($"正在接收手机文件: {safeName} ({sizeText})...");
+            ProgressChanged?.Invoke(new FileTransferProgress(true, $"正在接收: {safeName}", "正在连接手机传输通道...", 0, true));
             _notifier.ShowFileTransferToast("正在接收手机文件", $"{safeName} ({sizeText})");
 
             string url = $"http://{ip}:{port}/file?token={token}";
             bool wifiConnectTriggered = false;
 
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+            using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 
-            for (int attempt = 1; attempt <= 12; attempt++)
+            try
             {
-                try
+                for (int attempt = 1; attempt <= 12; attempt++)
                 {
-                    using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
-                    if (resp.IsSuccessStatusCode)
+                    ct.ThrowIfCancellationRequested();
+                    try
                     {
-                        await using var netStream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
-                        await using var fileStream = File.Create(destPath);
-                        await netStream.CopyToAsync(fileStream).ConfigureAwait(false);
-                        await fileStream.FlushAsync().ConfigureAwait(false);
-
-                        StatusChanged?.Invoke($"已接收文件: {safeName}");
-                        _notifier.ShowFileTransferToast("文件接收完成", $"{safeName} 已保存到 Downloads\\AirTether", _downloadDir);
-                        await _client.SendEventJsonAsync(JsonSerializer.Serialize(new { t = "xfer_done", ok = true })).ConfigureAwait(false);
-                        return;
-                    }
-                }
-                catch
-                {
-                    // If unreachable on first failure, auto-connect to phone's Wi-Fi hotspot
-                    if (!wifiConnectTriggered && (needHotspot || _settings.AutoConnectHotspotWifi))
-                    {
-                        wifiConnectTriggered = true;
-                        string ssid = _resolveTargetSsid();
-                        if (!string.IsNullOrWhiteSpace(ssid))
+                        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        reqCts.CancelAfter(TimeSpan.FromSeconds(15));
+                        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, reqCts.Token).ConfigureAwait(false);
+                        if (resp.IsSuccessStatusCode)
                         {
-                            StatusChanged?.Invoke($"正在通过热点 {ssid} 建立高速传输通道...");
-                            _wifiConnector.TriggerConnect(ssid);
+                            long expectedLen = resp.Content.Headers.ContentLength ?? fileSize;
+                            await using var netStream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                            await using var fileStream = File.Create(destPath);
+
+                            byte[] buffer = new byte[32 * 1024];
+                            long totalRead = 0;
+                            var sw = Stopwatch.StartNew();
+                            long lastReportMs = -200;
+
+                            while (true)
+                            {
+                                int read = await netStream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                                if (read <= 0) break;
+                                await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                                totalRead += read;
+
+                                long elapsedMs = sw.ElapsedMilliseconds;
+                                if (elapsedMs - lastReportMs >= 100)
+                                {
+                                    lastReportMs = elapsedMs;
+                                    double speedMb = elapsedMs > 0 ? (totalRead / (1024.0 * 1024.0)) / (elapsedMs / 1000.0) : 0;
+                                    double pct = expectedLen > 0 ? Math.Clamp(totalRead * 100.0 / expectedLen, 0, 100) : 0;
+                                    string detail = expectedLen > 0
+                                        ? $"{pct:F0}%  ·  {FormatFileSize(totalRead)} / {FormatFileSize(expectedLen)}  ·  {speedMb:F1} MB/s"
+                                        : $"{FormatFileSize(totalRead)}  ·  {speedMb:F1} MB/s";
+                                    ProgressChanged?.Invoke(new FileTransferProgress(true, $"正在接收: {safeName}", detail, pct, expectedLen <= 0));
+                                }
+                            }
+                            await fileStream.FlushAsync(ct).ConfigureAwait(false);
+
+                            ProgressChanged?.Invoke(new FileTransferProgress(false));
+                            StatusChanged?.Invoke($"已接收文件: {safeName}");
+                            _notifier.ShowFileTransferToast("文件接收完成", $"{safeName} 已保存到 {downloadDir}", downloadDir);
+                            await _client.SendEventJsonAsync(JsonSerializer.Serialize(new { t = "xfer_done", ok = true })).ConfigureAwait(false);
+                            return;
                         }
                     }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
+                        // If unreachable on first failure, auto-connect to phone's Wi-Fi hotspot
+                        if (!wifiConnectTriggered && (needHotspot || _settings.AutoConnectHotspotWifi))
+                        {
+                            wifiConnectTriggered = true;
+                            string ssid = _resolveTargetSsid();
+                            if (!string.IsNullOrWhiteSpace(ssid))
+                            {
+                                StatusChanged?.Invoke($"正在通过热点 {ssid} 建立高速传输通道...");
+                                ProgressChanged?.Invoke(new FileTransferProgress(true, $"正在接收: {safeName}", $"1/2 正在连接热点 {ssid}...", 0, true));
+                                _wifiConnector.TriggerConnect(ssid);
+                            }
+                        }
+                    }
+
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                 }
 
-                await Task.Delay(2000).ConfigureAwait(false);
+                ProgressChanged?.Invoke(new FileTransferProgress(false));
+                StatusChanged?.Invoke($"接收文件失败: {safeName}（无法连接手机传输端口）");
+                _notifier.ShowFileTransferToast("文件接收失败", $"无法连接到手机 ({ip}:{port})，请确认已连接同一网络或手机热点");
             }
-
-            StatusChanged?.Invoke($"接收文件失败: {safeName}（无法连接手机传输端口）");
-            _notifier.ShowFileTransferToast("文件接收失败", $"无法连接到手机 ({ip}:{port})，请确认已连接同一网络或手机热点");
+            catch (OperationCanceledException)
+            {
+                try { if (File.Exists(destPath)) File.Delete(destPath); } catch { }
+                ProgressChanged?.Invoke(new FileTransferProgress(false));
+            }
         });
     }
 
@@ -109,17 +169,24 @@ public sealed class FileTransferService : IDisposable
     /// Direction B: PC -> Phone fast transfer.
     /// Starts an ephemeral local HTTP server, ensures Hotspot/LAN connectivity, and sends BLE handshake.
     /// </summary>
-    public async Task SendFileToPhoneAsync(string filePath)
+    public async Task<bool> SendFileToPhoneAsync(string filePath, bool waitForCompletion = false)
     {
         if (!File.Exists(filePath) || _client.ConnectionState != BleConnectionState.Connected)
-            return;
+            return false;
 
         StopServer();
+        Interlocked.Exchange(ref _outgoingCompletionTcs, null)?.TrySetResult(false);
 
         var fileInfo = new FileInfo(filePath);
         string fileName = fileInfo.Name;
         long fileSize = fileInfo.Length;
         string token = Guid.NewGuid().ToString("N")[..10];
+
+        try { _transferCts?.Cancel(); } catch { }
+        try { _transferCts?.Dispose(); } catch { }
+        var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        _transferCts = cts;
+        var ct = cts.Token;
 
         // If phone hotspot is off and PC has no Wi-Fi IP, or auto-connect is enabled and hotspot is off:
         // Prefer existing Wi-Fi LAN IP if available; otherwise auto-open hotspot & connect PC!
@@ -127,6 +194,7 @@ public sealed class FileTransferService : IDisposable
         if ((!hasWifiIp || string.IsNullOrWhiteSpace(localIp)) && !_client.CurrentStatus.HotspotEnabled)
         {
             StatusChanged?.Invoke("无网快传：正在开启手机热点并连接...");
+            ProgressChanged?.Invoke(new FileTransferProgress(true, $"准备发送: {fileName}", "1/2 正在开启手机热点并连接...", 0, true));
             await _client.SendCommandAsync(BleCommand.HotspotOn).ConfigureAwait(false);
             string ssid = _resolveTargetSsid();
             if (!string.IsNullOrWhiteSpace(ssid))
@@ -134,36 +202,47 @@ public sealed class FileTransferService : IDisposable
                 _wifiConnector.TriggerConnect(ssid);
             }
 
-            for (int i = 0; i < 12; i++)
+            try
             {
-                await Task.Delay(1500).ConfigureAwait(false);
-                var (refreshedIp, refreshedWifi) = FindPreferredLocalIp();
-                if (refreshedWifi && !string.IsNullOrWhiteSpace(refreshedIp))
+                for (int i = 0; i < 12; i++)
                 {
-                    localIp = refreshedIp;
-                    break;
+                    await Task.Delay(1500, ct).ConfigureAwait(false);
+                    var (refreshedIp, refreshedWifi) = FindPreferredLocalIp();
+                    if (refreshedWifi && !string.IsNullOrWhiteSpace(refreshedIp))
+                    {
+                        localIp = refreshedIp;
+                        break;
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                ProgressChanged?.Invoke(new FileTransferProgress(false));
+                return false;
             }
         }
 
         if (string.IsNullOrWhiteSpace(localIp))
         {
+            ProgressChanged?.Invoke(new FileTransferProgress(false));
             StatusChanged?.Invoke("快传失败：未找到可用的局域网或热点 IP");
             _notifier.ShowFileTransferToast("快传启动失败", "电脑未连接到 Wi-Fi 或手机热点");
-            return;
+            return false;
         }
 
         var listener = new TcpListener(IPAddress.Any, 0);
         listener.Start();
         int port = ((IPEndPoint)listener.LocalEndpoint).Port;
 
-        var cts = new CancellationTokenSource(TimeSpan.FromMinutes(2));
         _activeListener = listener;
         _serveCts = cts;
+        var completionTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _outgoingCompletionTcs = completionTcs;
 
-        _ = Task.Run(() => ServeFileLoopAsync(listener, filePath, fileSize, token, cts.Token), cts.Token);
+        _ = Task.Run(() => ServeFileLoopAsync(listener, filePath, fileName, fileSize, token, ct), ct);
 
         StatusChanged?.Invoke($"正在发送文件到手机: {fileName} ({FormatFileSize(fileSize)})...");
+        ProgressChanged?.Invoke(new FileTransferProgress(true, $"正在发送: {fileName}", $"等待手机接收 ({FormatFileSize(fileSize)})...", 0, true));
         string handshakeJson = JsonSerializer.Serialize(new
         {
             t = "xfer_pull_start",
@@ -177,14 +256,32 @@ public sealed class FileTransferService : IDisposable
         bool sent = await _client.SendEventJsonAsync(handshakeJson).ConfigureAwait(false);
         if (!sent)
         {
+            Interlocked.Exchange(ref _outgoingCompletionTcs, null)?.TrySetResult(false);
             StopServer();
+            ProgressChanged?.Invoke(new FileTransferProgress(false));
             StatusChanged?.Invoke("发送快传指令失败");
+            return false;
+        }
+
+        if (!waitForCompletion)
+            return true;
+
+        try
+        {
+            using var reg = ct.Register(() => completionTcs.TrySetResult(false));
+            return await completionTcs.Task.ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
         }
     }
 
     public void OnPhoneTransferAck(bool ok, string message)
     {
+        Interlocked.Exchange(ref _outgoingCompletionTcs, null)?.TrySetResult(ok);
         StopServer();
+        ProgressChanged?.Invoke(new FileTransferProgress(false));
         if (ok)
         {
             StatusChanged?.Invoke($"文件已发送到手机 ({message})");
@@ -200,6 +297,7 @@ public sealed class FileTransferService : IDisposable
     private async Task ServeFileLoopAsync(
         TcpListener listener,
         string filePath,
+        string fileName,
         long fileSize,
         string expectedToken,
         CancellationToken token)
@@ -250,7 +348,30 @@ public sealed class FileTransferService : IDisposable
                     await stream.WriteAsync(headerBytes, token).ConfigureAwait(false);
 
                     await using var fs = File.OpenRead(filePath);
-                    await fs.CopyToAsync(stream, 32 * 1024, token).ConfigureAwait(false);
+                    byte[] buf = new byte[32 * 1024];
+                    long totalSent = 0;
+                    var sw = Stopwatch.StartNew();
+                    long lastReportMs = -200;
+
+                    while (true)
+                    {
+                        int read = await fs.ReadAsync(buf, token).ConfigureAwait(false);
+                        if (read <= 0) break;
+                        await stream.WriteAsync(buf.AsMemory(0, read), token).ConfigureAwait(false);
+                        totalSent += read;
+
+                        long elapsedMs = sw.ElapsedMilliseconds;
+                        if (elapsedMs - lastReportMs >= 100)
+                        {
+                            lastReportMs = elapsedMs;
+                            double speedMb = elapsedMs > 0 ? (totalSent / (1024.0 * 1024.0)) / (elapsedMs / 1000.0) : 0;
+                            double pct = fileSize > 0 ? Math.Clamp(totalSent * 100.0 / fileSize, 0, 100) : 0;
+                            string detail = fileSize > 0
+                                ? $"{pct:F0}%  ·  {FormatFileSize(totalSent)} / {FormatFileSize(fileSize)}  ·  {speedMb:F1} MB/s"
+                                : $"{FormatFileSize(totalSent)}  ·  {speedMb:F1} MB/s";
+                            ProgressChanged?.Invoke(new FileTransferProgress(true, $"正在发送: {fileName}", detail, pct, fileSize <= 0));
+                        }
+                    }
                     await stream.FlushAsync(token).ConfigureAwait(false);
                 }
             }
@@ -341,6 +462,10 @@ public sealed class FileTransferService : IDisposable
 
     public void Dispose()
     {
+        Interlocked.Exchange(ref _outgoingCompletionTcs, null)?.TrySetResult(false);
+        try { _transferCts?.Cancel(); } catch { }
+        try { _transferCts?.Dispose(); } catch { }
+        _transferCts = null;
         StopServer();
     }
 }

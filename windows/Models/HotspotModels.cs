@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Windows;
 
 namespace AirTether.Models;
 
@@ -19,7 +20,9 @@ public enum BleCommand : byte
     HotspotToggle = 0x02,
     RefreshStatus = 0x03,
     CallReject = 0x04,
-    CallSilence = 0x05
+    CallSilence = 0x05,
+    FindPhoneStart = 0x06,
+    FindPhoneStop = 0x07
 }
 
 public enum CallState : byte
@@ -250,6 +253,71 @@ public sealed class DiscoveredBleDevice
     public bool HasTargetService { get; set; }
     public DateTime LastSeen { get; set; } = DateTime.UtcNow;
 
+    public BleConnectionState ItemConnectionState { get; init; } = BleConnectionState.Disconnected;
+    public bool IsLastPaired { get; init; }
+    public bool HasRecentRssi { get; init; } = true;
+
+    public bool IsConnected => ItemConnectionState == BleConnectionState.Connected;
+    public bool IsConnecting => ItemConnectionState == BleConnectionState.Connecting;
+    public bool CanConnect => ItemConnectionState == BleConnectionState.Disconnected;
+    public Visibility ConnectButtonVisibility => CanConnect ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility StatusBadgeVisibility => CanConnect ? Visibility.Collapsed : Visibility.Visible;
+    public string StatusBadgeText => ItemConnectionState switch
+    {
+        BleConnectionState.Connected => "已连接",
+        BleConnectionState.Connecting => "连接中...",
+        _ => ""
+    };
+
     public string DisplayTitle => string.IsNullOrWhiteSpace(Name) ? FormattedAddress : Name;
-    public string Subtitle => $"{FormattedAddress}  ·  {Rssi} dBm";
+
+    public string Subtitle
+    {
+        get
+        {
+            bool isUnnamed = string.IsNullOrWhiteSpace(Name) || Name == "未知设备";
+            if (IsConnected)
+            {
+                return HasRecentRssi && Rssi != 0
+                    ? $"当前已连接  ·  {FormatSignalQuality(Rssi)}"
+                    : "当前已连接";
+            }
+            if (IsConnecting)
+            {
+                return "正在建立连接...";
+            }
+
+            string sig = HasRecentRssi && Rssi != 0 ? FormatSignalQuality(Rssi) : "可连接";
+            if (IsLastPaired)
+            {
+                return $"上次连接  ·  {sig}";
+            }
+            return isUnnamed ? $"{FormattedAddress}  ·  {sig}" : sig;
+        }
+    }
+
+    public string DetailToolTip =>
+        $"{DisplayTitle}\n蓝牙地址: {FormattedAddress}" +
+        (HasRecentRssi && Rssi != 0 ? $"\n信号强度: {Rssi} dBm" : "");
+
+    private static string FormatSignalQuality(short rssi) => rssi switch
+    {
+        >= -60 => "信号极佳",
+        >= -72 => "信号良好",
+        >= -84 => "信号一般",
+        _ => "信号较弱"
+    };
 }
+
+public sealed record FileTransferProgress(
+    bool IsActive = false,
+    string Title = "",
+    string Detail = "",
+    double Percent = 0,
+    bool IsIndeterminate = false);
+
+public sealed record PeerCapabilities(
+    bool Known = false,
+    bool NotificationMirrorEnabled = true,
+    bool NotificationAccessGranted = true,
+    bool OtpSyncEnabled = true);

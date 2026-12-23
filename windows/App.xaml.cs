@@ -1,6 +1,9 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -13,6 +16,7 @@ using AirTether.Views;
 using Microsoft.Win32;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
+using Wpf.Ui.Markup;
 using TrayNotifyIcon = Wpf.Ui.Tray.Controls.NotifyIcon;
 
 namespace AirTether;
@@ -21,10 +25,15 @@ public partial class App : System.Windows.Application
 {
     private const string MutexName = "Global\\AirTetherTrayAppMutex";
     private const string ActivateEventName = "Global\\AirTetherShowFlyoutEvent";
+    private static readonly string IpcPipeName = $"AirTetherIpcPipe_{Environment.UserName}";
 
     private Mutex? _singleInstanceMutex;
     private EventWaitHandle? _activateEvent;
     private RegisteredWaitHandle? _activateWaitHandle;
+    private CancellationTokenSource? _ipcCts;
+    private readonly Queue<string> _pendingShellSendQueue = new();
+    private DateTime _pendingShellSendUtc = DateTime.MinValue;
+    private bool _isDrainingShellSendQueue;
     private AppSettings? _settings;
     private BleHotspotClient? _client;
     private IncomingCallNotifier? _callNotifier;
@@ -33,7 +42,9 @@ public partial class App : System.Windows.Application
     private BatteryAlertService? _batteryAlert;
     private FileTransferService? _fileTransfer;
     private FlyoutWindow? _flyout;
+    private SettingsWindow? _settingsWindow;
     private Window? _trayHostWindow;
+    private PeerCapabilities _peerCaps = new();
 
     private TrayNotifyIcon? _signalNotifyIcon;
     private TrayNotifyIcon? _networkNotifyIcon;
@@ -45,13 +56,26 @@ public partial class App : System.Windows.Application
 
     private bool _lastKnownHotspotEnabled;
     private bool _pendingAutoConnect;
+    private bool _isFindingPhone;
     private bool _isOpeningFromTray;
     private bool _cleanedUp;
+    private Wpf.Ui.Controls.MenuItem? _findPhoneMenuItem;
+    private Wpf.Ui.Controls.MenuItem? _findPhoneNetMenuItem;
 
     private const int VkLbutton = 0x01;
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativePoint
+    {
+        public int X;
+        public int Y;
+    }
+
     [DllImport("user32.dll")]
     private static extern short GetAsyncKeyState(int vKey);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorPos(out NativePoint lpPoint);
 
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -61,17 +85,26 @@ public partial class App : System.Windows.Application
             typeof(FrameworkElement),
             new FrameworkPropertyMetadata(XmlLanguage.GetLanguage("zh-CN")));
 
+        var sendFileArgs = ParseSendFileArgs(e.Args);
+
         _singleInstanceMutex = new Mutex(true, MutexName, out bool createdNew);
         if (!createdNew)
         {
-            try
+            if (sendFileArgs.Count > 0)
             {
-                using var evt = EventWaitHandle.OpenExisting(ActivateEventName);
-                evt.Set();
+                SendIpcCommands(sendFileArgs.Select(path => $"SEND_FILE:{path}"));
             }
-            catch
+            else
             {
-                // Ignore if event is unavailable
+                try
+                {
+                    using var evt = EventWaitHandle.OpenExisting(ActivateEventName);
+                    evt.Set();
+                }
+                catch
+                {
+                    // Ignore if event is unavailable
+                }
             }
             Shutdown();
             return;
@@ -82,9 +115,12 @@ public partial class App : System.Windows.Application
         {
             Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout());
         }, null, -1, false);
+        StartIpcServer();
 
+        _settings = AppSettings.Load();
+        AppSettings.SetExplorerContextMenu(_settings.EnableExplorerContextMenu);
         _isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
-        ApplySystemTheme();
+        ApplyConfiguredTheme();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
 
         // WPF-UI.Tray requires MainWindow to have an active PresentationSource during Register().
@@ -105,7 +141,6 @@ public partial class App : System.Windows.Application
         _trayHostWindow.Show();
         _trayHostWindow.Hide();
 
-        _settings = AppSettings.Load();
         _client = new BleHotspotClient(_settings);
         _callNotifier = new IncomingCallNotifier(_client);
         _wifiConnector = new WifiAutoConnector();
@@ -119,12 +154,17 @@ public partial class App : System.Windows.Application
             ToggleHotspotFromUiAsync,
             SendClipboardToPhoneAsync,
             SendFileToPhoneFromPickerAsync,
+            SendDroppedFileToPhoneAsync,
+            () => _fileTransfer.CancelActiveTransfer(),
+            ToggleFindPhoneAsync,
             OpenSettingsDialog,
             ExitApplication);
+        _flyout.ApplyTaskbarTheme(_isLightTaskbar);
 
         _wifiConnector.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
         _proximityLock.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
         _fileTransfer.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
+        _fileTransfer.ProgressChanged += prog => _flyout.SetTransferProgress(prog);
 
         SetupTrayIcons();
 
@@ -141,9 +181,154 @@ public partial class App : System.Windows.Application
             _client.StartBackgroundReconnectScan();
         }
 
+        if (sendFileArgs.Count > 0)
+        {
+            foreach (string filePath in sendFileArgs)
+            {
+                EnqueueFileSendFromShell(filePath);
+            }
+        }
+
         if (Debugger.IsAttached)
         {
             _flyout.ShowFlyout();
+        }
+    }
+
+    private static List<string> ParseSendFileArgs(string[] args)
+    {
+        var files = new List<string>();
+        if (args is null || args.Length == 0) return files;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            string arg = args[i];
+            if (string.Equals(arg, "--send", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            {
+                string candidate = args[++i].Trim().Trim('"');
+                if (!string.IsNullOrWhiteSpace(candidate) && File.Exists(candidate))
+                {
+                    files.Add(Path.GetFullPath(candidate));
+                }
+            }
+            else if (!arg.StartsWith("-", StringComparison.Ordinal) && File.Exists(arg.Trim().Trim('"')))
+            {
+                files.Add(Path.GetFullPath(arg.Trim().Trim('"')));
+            }
+        }
+        return files;
+    }
+
+    private static void SendIpcCommands(IEnumerable<string> commands)
+    {
+        try
+        {
+            using var client = new NamedPipeClientStream(".", IpcPipeName, PipeDirection.Out);
+            client.Connect(2500);
+            using var writer = new StreamWriter(client, new UTF8Encoding(false)) { AutoFlush = true };
+            foreach (string cmd in commands)
+            {
+                writer.WriteLine(cmd);
+            }
+        }
+        catch
+        {
+            // Ignore IPC failures when primary instance is shutting down
+        }
+    }
+
+    private void StartIpcServer()
+    {
+        _ipcCts = new CancellationTokenSource();
+        var ct = _ipcCts.Token;
+
+        _ = Task.Run(async () =>
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                try
+                {
+                    using var server = new NamedPipeServerStream(
+                        IpcPipeName,
+                        PipeDirection.In,
+                        NamedPipeServerStream.MaxAllowedServerInstances,
+                        PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous);
+
+                    await server.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                    using var reader = new StreamReader(server, Encoding.UTF8);
+                    while (!ct.IsCancellationRequested)
+                    {
+                        string? line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+                        if (line is null) break;
+                        if (line.StartsWith("SEND_FILE:", StringComparison.Ordinal))
+                        {
+                            string filePath = line["SEND_FILE:".Length..].Trim();
+                            if (!string.IsNullOrWhiteSpace(filePath))
+                            {
+                                _ = Dispatcher.BeginInvoke(() => EnqueueFileSendFromShell(filePath));
+                            }
+                        }
+                        else if (string.Equals(line, "SHOW_FLYOUT", StringComparison.Ordinal))
+                        {
+                            _ = Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout());
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch
+                {
+                    try { await Task.Delay(200, ct).ConfigureAwait(false); } catch { break; }
+                }
+            }
+        }, ct);
+    }
+
+    private void EnqueueFileSendFromShell(string filePath)
+    {
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
+            return;
+
+        _pendingShellSendQueue.Enqueue(filePath);
+        _pendingShellSendUtc = DateTime.UtcNow;
+
+        if (_client?.ConnectionState == BleConnectionState.Connected)
+        {
+            _ = DrainPendingShellSendQueueAsync();
+            return;
+        }
+
+        string fileName = Path.GetFileName(filePath);
+        _flyout?.ShowFlyout();
+        _flyout?.SetWifiStatusMessage($"未连接手机，连接后将自动发送: {fileName}");
+        _callNotifier?.ShowFileTransferToast("等待连接手机", $"请先连接手机，连接后将自动发送 {fileName}");
+        if (_client is not null && !_client.IsScanning && _client.ConnectionState == BleConnectionState.Disconnected)
+        {
+            _client.StartScan();
+        }
+    }
+
+    private async Task DrainPendingShellSendQueueAsync()
+    {
+        if (_isDrainingShellSendQueue || _client is null || _fileTransfer is null)
+            return;
+
+        _isDrainingShellSendQueue = true;
+        try
+        {
+            while (_pendingShellSendQueue.Count > 0 && _client.ConnectionState == BleConnectionState.Connected)
+            {
+                string nextPath = _pendingShellSendQueue.Dequeue();
+                if (!File.Exists(nextPath)) continue;
+                await _fileTransfer.SendFileToPhoneAsync(nextPath, waitForCompletion: true);
+            }
+        }
+        finally
+        {
+            _isDrainingShellSendQueue = false;
         }
     }
 
@@ -155,20 +340,48 @@ public partial class App : System.Windows.Application
         Dispatcher.BeginInvoke(() =>
         {
             _isLightTaskbar = TrayIconRenderer.IsTaskbarLightTheme();
-            ApplySystemTheme();
+            ApplyConfiguredTheme();
             _flyout?.RefreshUi();
             UpdateTrayIcons(force: true);
         });
     }
 
-    private static void ApplySystemTheme()
+    private void ApplyConfiguredTheme()
     {
-        bool isLight = TrayIconRenderer.IsAppLightTheme();
+        string pref = _settings?.ThemePreference ?? "System";
+        bool isLight = pref switch
+        {
+            "Light" => true,
+            "Dark" => false,
+            _ => TrayIconRenderer.IsAppLightTheme()
+        };
         ApplicationThemeManager.Apply(
             isLight ? ApplicationTheme.Light : ApplicationTheme.Dark,
             WindowBackdropType.Mica,
             true);
         ApplicationAccentColorManager.ApplySystemAccent();
+
+        // Keep tray flyout and tray context menus matched to the Windows taskbar theme.
+        _flyout?.ApplyTaskbarTheme(_isLightTaskbar);
+        ApplyTrayContextMenuTheme(_signalNotifyIcon?.Menu, _isLightTaskbar);
+        ApplyTrayContextMenuTheme(_networkNotifyIcon?.Menu, _isLightTaskbar);
+    }
+
+    private static void ApplyTrayContextMenuTheme(ContextMenu? menu, bool isLightTaskbar)
+    {
+        if (menu is null) return;
+        var merged = menu.Resources.MergedDictionaries;
+        for (int i = merged.Count - 1; i >= 0; i--)
+        {
+            if (merged[i] is ThemesDictionary)
+            {
+                merged.RemoveAt(i);
+            }
+        }
+        merged.Insert(0, new ThemesDictionary
+        {
+            Theme = isLightTaskbar ? ApplicationTheme.Light : ApplicationTheme.Dark
+        });
     }
 
     private async Task SendClipboardToPhoneAsync()
@@ -225,6 +438,50 @@ public partial class App : System.Windows.Application
         }
     }
 
+    private async Task SendDroppedFileToPhoneAsync(string filePath)
+    {
+        if (_client is null || _fileTransfer is null || _client.ConnectionState != BleConnectionState.Connected)
+            return;
+        if (string.IsNullOrWhiteSpace(filePath) || !System.IO.File.Exists(filePath))
+            return;
+
+        await _fileTransfer.SendFileToPhoneAsync(filePath);
+    }
+
+    private async Task ToggleFindPhoneAsync()
+    {
+        if (_client is null || _client.ConnectionState != BleConnectionState.Connected)
+            return;
+
+        bool nextRinging = !_isFindingPhone;
+        bool ok = await _client.SendCommandAsync(
+            nextRinging ? BleCommand.FindPhoneStart : BleCommand.FindPhoneStop);
+        if (ok)
+        {
+            _isFindingPhone = nextRinging;
+            _flyout?.SetFindPhoneState(_isFindingPhone);
+            UpdateFindPhoneMenuItem();
+            _flyout?.SetWifiStatusMessage(_isFindingPhone ? "已触发手机响铃寻机（再次点击停止）" : "已停止手机响铃");
+        }
+        else
+        {
+            _flyout?.SetWifiStatusMessage("发送寻机指令失败");
+        }
+    }
+
+    private void UpdateFindPhoneMenuItem()
+    {
+        string header = _isFindingPhone ? "停止找手机响铃" : "寻找我的手机";
+        if (_findPhoneMenuItem is not null)
+        {
+            _findPhoneMenuItem.Header = header;
+        }
+        if (_findPhoneNetMenuItem is not null)
+        {
+            _findPhoneNetMenuItem.Header = header;
+        }
+    }
+
     private void OnBleEventJsonReceived(string json)
     {
         if (_settings is null || _callNotifier is null || _fileTransfer is null || _client is null)
@@ -272,6 +529,48 @@ public partial class App : System.Windows.Application
                         }
                         break;
                     }
+                case "otp":
+                    {
+                        if (!_settings.EnableOtpAutoCopy) break;
+                        string code = root.TryGetProperty("code", out var cProp) ? cProp.GetString() ?? "" : "";
+                        string app = root.TryGetProperty("app", out var aProp) ? aProp.GetString() ?? "短信/通知" : "短信/通知";
+                        string preview = root.TryGetProperty("preview", out var pProp) ? pProp.GetString() ?? "" : "";
+                        if (!string.IsNullOrWhiteSpace(code))
+                        {
+                            try
+                            {
+                                System.Windows.Clipboard.SetText(code);
+                            }
+                            catch
+                            {
+                                // Ignore clipboard lock errors
+                            }
+                            _callNotifier.ShowOtpToast(code, app, preview, deviceName, recopyCode =>
+                                Dispatcher.BeginInvoke(() =>
+                                {
+                                    try
+                                    {
+                                        System.Windows.Clipboard.SetText(recopyCode);
+                                        _flyout?.SetWifiStatusMessage($"已再次复制验证码: {recopyCode}");
+                                    }
+                                    catch
+                                    {
+                                        // Ignore clipboard lock errors
+                                    }
+                                }));
+                            _flyout?.SetWifiStatusMessage($"已自动复制验证码: {code}");
+                        }
+                        break;
+                    }
+                case "find_state":
+                    {
+                        bool ringing = root.TryGetProperty("ringing", out var rProp) && rProp.GetBoolean();
+                        _isFindingPhone = ringing;
+                        _flyout?.SetFindPhoneState(ringing);
+                        UpdateFindPhoneMenuItem();
+                        _flyout?.SetWifiStatusMessage(ringing ? "手机正在响铃寻机中..." : "手机已停止响铃");
+                        break;
+                    }
                 case "notif":
                     {
                         if (!_settings.EnableNotificationMirror) break;
@@ -301,6 +600,25 @@ public partial class App : System.Windows.Application
                         bool ok = root.TryGetProperty("ok", out var okP) && okP.GetBoolean();
                         string msg = root.TryGetProperty("msg", out var mP) ? mP.GetString() ?? "" : "";
                         _fileTransfer.OnPhoneTransferAck(ok, msg);
+                        break;
+                    }
+                case "peer_caps":
+                    {
+                        bool notifMirror = !root.TryGetProperty("notifMirror", out var nmP) || nmP.GetBoolean();
+                        bool notifAccess = !root.TryGetProperty("notifAccess", out var naP) || naP.GetBoolean();
+                        bool otpSync = !root.TryGetProperty("otpSync", out var osP) || osP.GetBoolean();
+                        _peerCaps = new PeerCapabilities(
+                            Known: true,
+                            NotificationMirrorEnabled: notifMirror,
+                            NotificationAccessGranted: notifAccess,
+                            OtpSyncEnabled: otpSync);
+                        _settingsWindow?.UpdatePeerCapabilityHint(
+                            _client.ConnectionState == BleConnectionState.Connected,
+                            _peerCaps);
+                        if ((_settings.EnableNotificationMirror || _settings.EnableOtpAutoCopy) && !notifAccess)
+                        {
+                            _flyout?.SetWifiStatusMessage("提示：手机端尚未开启通知使用权");
+                        }
                         break;
                     }
             }
@@ -348,6 +666,14 @@ public partial class App : System.Windows.Application
         {
             _lastKnownHotspotEnabled = false;
             _pendingAutoConnect = false;
+            _peerCaps = new PeerCapabilities();
+            _settingsWindow?.UpdatePeerCapabilityHint(false, _peerCaps);
+            if (_isFindingPhone)
+            {
+                _isFindingPhone = false;
+                _flyout?.SetFindPhoneState(false);
+                UpdateFindPhoneMenuItem();
+            }
             return;
         }
 
@@ -369,6 +695,18 @@ public partial class App : System.Windows.Application
         {
             _lastKnownHotspotEnabled = st.HotspotEnabled;
         }
+
+        if (_pendingShellSendQueue.Count > 0)
+        {
+            if ((DateTime.UtcNow - _pendingShellSendUtc) <= TimeSpan.FromMinutes(2))
+            {
+                _ = DrainPendingShellSendQueueAsync();
+            }
+            else
+            {
+                _pendingShellSendQueue.Clear();
+            }
+        }
     }
 
     private string ResolveTargetSsid()
@@ -386,27 +724,7 @@ public partial class App : System.Windows.Application
         var initialStatus = _client?.CurrentStatus ?? new HotspotStatus();
         var initialConn = _client?.ConnectionState ?? BleConnectionState.Disconnected;
 
-        var trayMenuFont = new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
-        var signalMenu = new ContextMenu { FontFamily = trayMenuFont };
-        signalMenu.Items.Add(CreateMenuItem("打开控制面板", SymbolRegular.Window20, (_, _) =>
-            Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout(), DispatcherPriority.Background)));
-        signalMenu.Items.Add(CreateMenuItem("开关手机热点", SymbolRegular.Wifi120, async (_, _) =>
-        {
-            if (_client?.ConnectionState == BleConnectionState.Connected)
-            {
-                await ToggleHotspotFromUiAsync();
-            }
-            else
-            {
-                _flyout?.ShowFlyout();
-            }
-        }));
-        signalMenu.Items.Add(CreateMenuItem("发送剪贴板到手机", SymbolRegular.ClipboardPaste20, async (_, _) => await SendClipboardToPhoneAsync()));
-        signalMenu.Items.Add(CreateMenuItem("无网快传文件到手机...", SymbolRegular.Share20, async (_, _) => await SendFileToPhoneFromPickerAsync()));
-        signalMenu.Items.Add(CreateMenuItem("设置...", SymbolRegular.Settings20, (_, _) => OpenSettingsDialog()));
-        signalMenu.Items.Add(new Separator());
-        signalMenu.Items.Add(CreateMenuItem("退出", SymbolRegular.ArrowExit20, (_, _) => ExitApplication()));
-
+        var signalMenu = BuildTrayContextMenu(out _findPhoneMenuItem);
         _signalNotifyIcon = new TrayNotifyIcon
         {
             FocusOnLeftClick = false,
@@ -418,31 +736,78 @@ public partial class App : System.Windows.Application
         _signalNotifyIcon.LeftClick += OnTrayIconLeftClick;
         _signalNotifyIcon.Register();
 
-        var networkMenu = new ContextMenu { FontFamily = trayMenuFont };
-        networkMenu.Items.Add(CreateMenuItem("自定义显示文本...", SymbolRegular.Edit20, (_, _) => OpenCustomNetworkTextDialog()));
-        networkMenu.Items.Add(CreateMenuItem("恢复自动显示 (跟随手机)", SymbolRegular.ArrowReset20, (_, _) =>
+        SyncNetworkTrayIconRegistration();
+    }
+
+    private void SyncNetworkTrayIconRegistration()
+    {
+        if (_settings?.ShowNetworkTrayIcon == true)
+        {
+            if (_networkNotifyIcon is null)
+            {
+                bool isLightTaskbar = _isLightTaskbar;
+                var status = _client?.CurrentStatus ?? new HotspotStatus();
+                var conn = _client?.ConnectionState ?? BleConnectionState.Disconnected;
+                var networkMenu = BuildTrayContextMenu(out _findPhoneNetMenuItem);
+
+                _networkNotifyIcon = new TrayNotifyIcon
+                {
+                    FocusOnLeftClick = false,
+                    MenuOnRightClick = true,
+                    Menu = networkMenu,
+                    TooltipText = "AirTether - 网络制式",
+                    Icon = TrayIconRenderer.RenderNetworkTextIcon(conn, status, _settings.CustomNetworkText, isLightTaskbar)
+                };
+                _networkNotifyIcon.LeftClick += OnTrayIconLeftClick;
+                _networkNotifyIcon.Register();
+                _lastNetworkIconKey = "";
+                UpdateFindPhoneMenuItem();
+            }
+        }
+        else if (_networkNotifyIcon is not null)
+        {
+            DisposeNotifyIcon(ref _networkNotifyIcon);
+            _findPhoneNetMenuItem = null;
+            _lastNetworkIconKey = "";
+            _lastNetworkTooltip = "";
+        }
+    }
+
+    private ContextMenu BuildTrayContextMenu(out Wpf.Ui.Controls.MenuItem findPhoneItem)
+    {
+        var trayMenuFont = new System.Windows.Media.FontFamily("Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI");
+        var menu = new ContextMenu { FontFamily = trayMenuFont };
+        ApplyTrayContextMenuTheme(menu, _isLightTaskbar);
+        menu.Items.Add(CreateMenuItem("打开控制面板", SymbolRegular.Window20, (_, _) =>
+            Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout(), DispatcherPriority.Background)));
+        menu.Items.Add(CreateMenuItem("开关手机热点", SymbolRegular.Wifi120, async (_, _) =>
+        {
+            if (_client?.ConnectionState == BleConnectionState.Connected)
+            {
+                await ToggleHotspotFromUiAsync();
+            }
+            else
+            {
+                _flyout?.ShowFlyout();
+            }
+        }));
+        menu.Items.Add(CreateMenuItem("发送剪贴板到手机", SymbolRegular.ClipboardPaste20, async (_, _) => await SendClipboardToPhoneAsync()));
+        menu.Items.Add(CreateMenuItem("无网快传文件到手机...", SymbolRegular.Share20, async (_, _) => await SendFileToPhoneFromPickerAsync()));
+        findPhoneItem = CreateMenuItem(_isFindingPhone ? "停止找手机响铃" : "寻找我的手机", SymbolRegular.Alert20, async (_, _) => await ToggleFindPhoneAsync());
+        menu.Items.Add(findPhoneItem);
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem("自定义网络图标文本...", SymbolRegular.Edit20, (_, _) => OpenCustomNetworkTextDialog()));
+        menu.Items.Add(CreateMenuItem("恢复自动网络文本", SymbolRegular.ArrowReset20, (_, _) =>
         {
             if (_settings is null) return;
             _settings.CustomNetworkText = "";
             _settings.Save();
             UpdateTrayIcons(force: true);
         }));
-        networkMenu.Items.Add(new Separator());
-        networkMenu.Items.Add(CreateMenuItem("打开控制面板", SymbolRegular.Window20, (_, _) =>
-            Dispatcher.BeginInvoke(() => _flyout?.ShowFlyout(), DispatcherPriority.Background)));
-        networkMenu.Items.Add(CreateMenuItem("设置...", SymbolRegular.Settings20, (_, _) => OpenSettingsDialog()));
-        networkMenu.Items.Add(CreateMenuItem("退出", SymbolRegular.ArrowExit20, (_, _) => ExitApplication()));
-
-        _networkNotifyIcon = new TrayNotifyIcon
-        {
-            FocusOnLeftClick = false,
-            MenuOnRightClick = true,
-            Menu = networkMenu,
-            TooltipText = "AirTether - 网络制式",
-            Icon = TrayIconRenderer.RenderNetworkTextIcon(initialConn, initialStatus, _settings?.CustomNetworkText, isLightTaskbar)
-        };
-        _networkNotifyIcon.LeftClick += OnTrayIconLeftClick;
-        _networkNotifyIcon.Register();
+        menu.Items.Add(new Separator());
+        menu.Items.Add(CreateMenuItem("设置...", SymbolRegular.Settings20, (_, _) => OpenSettingsDialog()));
+        menu.Items.Add(CreateMenuItem("退出", SymbolRegular.ArrowExit20, (_, _) => ExitApplication()));
+        return menu;
     }
 
     private static Wpf.Ui.Controls.MenuItem CreateMenuItem(string header, SymbolRegular symbol, RoutedEventHandler onClick)
@@ -460,14 +825,39 @@ public partial class App : System.Windows.Application
     {
         if (_settings is null) return;
         _flyout?.HideFlyout();
-        var dlg = new SettingsWindow(_settings);
-        if (dlg.ShowDialog() == true)
+
+        if (_settingsWindow is not null)
         {
-            _client?.OnSettingsUpdated();
-            _proximityLock?.OnSettingsUpdated();
-            _batteryAlert?.Reset();
-            UpdateTrayIcons(force: true);
+            _settingsWindow.ReloadFromSettings();
+            _settingsWindow.UpdatePeerCapabilityHint(
+                _client?.ConnectionState == BleConnectionState.Connected,
+                _peerCaps);
+            if (_settingsWindow.WindowState == WindowState.Minimized)
+            {
+                _settingsWindow.WindowState = WindowState.Normal;
+            }
+            _settingsWindow.Show();
+            _settingsWindow.Activate();
+            return;
         }
+
+        _settingsWindow = new SettingsWindow(_settings, OnSettingsAppliedImmediately);
+        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
+        _settingsWindow.UpdatePeerCapabilityHint(
+            _client?.ConnectionState == BleConnectionState.Connected,
+            _peerCaps);
+        _settingsWindow.Show();
+        _settingsWindow.Activate();
+    }
+
+    private void OnSettingsAppliedImmediately()
+    {
+        ApplyConfiguredTheme();
+        _client?.OnSettingsUpdated();
+        _proximityLock?.OnSettingsUpdated();
+        _batteryAlert?.Reset();
+        SyncNetworkTrayIconRegistration();
+        UpdateTrayIcons(force: true);
         _flyout?.RefreshUi();
     }
 
@@ -486,6 +876,10 @@ public partial class App : System.Windows.Application
             return;
         }
 
+        System.Drawing.Point? anchorPx = GetCursorPos(out var pt)
+            ? new System.Drawing.Point(pt.X, pt.Y)
+            : null;
+
         _isOpeningFromTray = true;
         try
         {
@@ -495,7 +889,7 @@ public partial class App : System.Windows.Application
                 await Task.Delay(15);
             }
             await Task.Delay(25);
-            _flyout.ShowFlyout();
+            _flyout.ShowFlyout(anchorPx);
         }
         finally
         {
@@ -511,6 +905,7 @@ public partial class App : System.Windows.Application
         {
             _settings.CustomNetworkText = dlg.ResultText;
             _settings.Save();
+            _settingsWindow?.ReloadFromSettings();
             UpdateTrayIcons(force: true);
         }
     }
@@ -527,7 +922,8 @@ public partial class App : System.Windows.Application
         {
             int bars = connState == BleConnectionState.Connected ? Math.Clamp(st.SignalBars, 0, 4) : 0;
             bool hsEnabled = connState == BleConnectionState.Connected && st.HotspotEnabled;
-            string sigKey = $"{(int)connState}:{bars}:{hsEnabled}:{isLightTaskbar}";
+            bool noService = st.NetworkType == NetworkType.None;
+            string sigKey = $"{(int)connState}:{bars}:{hsEnabled}:{noService}:{isLightTaskbar}";
             if (force || sigKey != _lastSignalIconKey)
             {
                 _lastSignalIconKey = sigKey;
@@ -605,11 +1001,18 @@ public partial class App : System.Windows.Application
         _fileTransfer?.Dispose();
         _fileTransfer = null;
 
+        try { _ipcCts?.Cancel(); } catch { }
+        try { _ipcCts?.Dispose(); } catch { }
+        _ipcCts = null;
+
         _proximityLock?.Dispose();
         _proximityLock = null;
 
         _wifiConnector?.Dispose();
         _wifiConnector = null;
+
+        try { _settingsWindow?.Close(); } catch { }
+        _settingsWindow = null;
 
         try { _flyout?.Close(); } catch { }
         _flyout = null;

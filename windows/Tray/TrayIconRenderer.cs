@@ -41,7 +41,8 @@ public static class TrayIconRenderer
     {
         bool connected = connectionState == BleConnectionState.Connected;
         int activeBars = connected ? Math.Clamp(status.SignalBars, 0, 4) : 0;
-        bool showCross = !connected || !status.HotspotEnabled;
+        bool showErrorCross = !connected || status.NetworkType == NetworkType.None;
+        bool showHotspotActiveDot = !showErrorCross && status.HotspotEnabled;
 
         const int size = 32;
         using var bmp = new Bitmap(size, size, PixelFormat.Format32bppArgb);
@@ -75,7 +76,7 @@ public static class TrayIconRenderer
             g.FillPath(i < activeBars ? activeBrush : inactiveBrush, path);
         }
 
-        if (showCross)
+        if (showErrorCross)
         {
             float badgeSize = 13.5f;
             float bx = size - badgeSize - 1f;
@@ -99,6 +100,21 @@ public static class TrayIconRenderer
             float inset = 3.8f;
             g.DrawLine(crossPen, bx + inset, by + inset, bx + badgeSize - inset, by + badgeSize - inset);
             g.DrawLine(crossPen, bx + badgeSize - inset, by + inset, bx + inset, by + badgeSize - inset);
+        }
+        else if (showHotspotActiveDot)
+        {
+            float dotSize = 10.5f;
+            float dx = size - dotSize - 1.5f;
+            float dy = size - dotSize - 1.5f;
+
+            Color ringColor = isLightTaskbar
+                ? Color.FromArgb(220, 243, 243, 243)
+                : Color.FromArgb(220, 0x20, 0x20, 0x20);
+            using var ringBrush = new SolidBrush(ringColor);
+            g.FillEllipse(ringBrush, dx - 1.5f, dy - 1.5f, dotSize + 3f, dotSize + 3f);
+
+            using var dotBrush = new SolidBrush(Color.FromArgb(255, 0x10, 0xB9, 0x81));
+            g.FillEllipse(dotBrush, dx, dy, dotSize, dotSize);
         }
 
         return ConvertToFrozenBitmapSource(bmp);

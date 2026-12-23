@@ -13,9 +13,17 @@
                  ShowInTaskbar="False"
                  Topmost="True"
                  ResizeMode="NoResize"
+                 WindowStartupLocation="Manual"
+                 AllowDrop="True"
+                 PreviewKeyDown="FlyoutWindow_PreviewKeyDown"
+                 DragOver="FlyoutWindow_DragOver"
+                 Drop="FlyoutWindow_Drop"
                  FontFamily="Segoe UI Variable Text, Segoe UI, Microsoft YaHei UI">
 
-    <Grid>
+    <Grid x:Name="RootGrid">
+        <Grid.RenderTransform>
+            <TranslateTransform x:Name="SlideTransform" X="0" Y="0"/>
+        </Grid.RenderTransform>
         <Grid.RowDefinitions>
             <RowDefinition Height="*"/>
             <RowDefinition Height="Auto"/>
@@ -112,6 +120,7 @@
 
             <!-- Win11 Quick Settings Hotspot Tile (Full-Width Stretched) -->
             <Button x:Name="BtnHotspotTile"
+                    IsEnabled="False"
                     Click="BtnHotspotTile_Click"
                     HorizontalAlignment="Stretch"
                     HorizontalContentAlignment="Stretch"
@@ -121,25 +130,43 @@
                     BorderThickness="1"
                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+                <Button.FocusVisualStyle>
+                    <Style/>
+                </Button.FocusVisualStyle>
                 <Button.Template>
                     <ControlTemplate TargetType="Button">
-                        <Border x:Name="TileBd"
-                                CornerRadius="8"
-                                Background="{TemplateBinding Background}"
-                                BorderBrush="{TemplateBinding BorderBrush}"
-                                BorderThickness="{TemplateBinding BorderThickness}"
-                                Padding="14,10">
-                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
-                        </Border>
+                        <Grid>
+                            <Border x:Name="TileBd"
+                                    CornerRadius="8"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    Padding="14,10">
+                                <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center"/>
+                            </Border>
+                            <Border x:Name="HoverOverlay"
+                                    CornerRadius="8"
+                                    Background="Transparent"
+                                    IsHitTestVisible="False"/>
+                            <Border x:Name="FocusRing"
+                                    CornerRadius="8"
+                                    BorderThickness="2"
+                                    BorderBrush="{DynamicResource TextFillColorPrimaryBrush}"
+                                    Visibility="Collapsed"
+                                    IsHitTestVisible="False"/>
+                        </Grid>
                         <ControlTemplate.Triggers>
                             <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="TileBd" Property="Opacity" Value="0.93"/>
+                                <Setter TargetName="HoverOverlay" Property="Background" Value="#14FFFFFF"/>
                             </Trigger>
                             <Trigger Property="IsPressed" Value="True">
-                                <Setter TargetName="TileBd" Property="Opacity" Value="0.84"/>
+                                <Setter TargetName="HoverOverlay" Property="Background" Value="#20000000"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="FocusRing" Property="Visibility" Value="Visible"/>
                             </Trigger>
                             <Trigger Property="IsEnabled" Value="False">
-                                <Setter TargetName="TileBd" Property="Opacity" Value="0.62"/>
+                                <Setter TargetName="TileBd" Property="Opacity" Value="0.58"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -209,10 +236,13 @@
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="8"/>
                     <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="8"/>
+                    <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
 
                 <ui:Button x:Name="BtnSendClipboard"
                            Grid.Column="0"
+                           IsEnabled="False"
                            Appearance="Secondary"
                            Height="60"
                            HorizontalAlignment="Stretch"
@@ -222,14 +252,14 @@
                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                            BorderThickness="1"
-                           Padding="8,6"
+                           Padding="6,6"
                            Click="BtnSendClipboard_Click"
                            ToolTip="将当前电脑剪贴板或网址推送到手机">
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                         <ui:SymbolIcon Symbol="ClipboardPaste20"
                                        FontSize="18"
                                        HorizontalAlignment="Center"/>
-                        <TextBlock Text="发剪贴板到手机"
+                        <TextBlock Text="发剪贴板"
                                    FontSize="12"
                                    Margin="0,5,0,0"
                                    HorizontalAlignment="Center"/>
@@ -238,6 +268,7 @@
 
                 <ui:Button x:Name="BtnSendFile"
                            Grid.Column="2"
+                           IsEnabled="False"
                            Appearance="Secondary"
                            Height="60"
                            HorizontalAlignment="Stretch"
@@ -247,20 +278,98 @@
                            Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                            BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                            BorderThickness="1"
-                           Padding="8,6"
+                           Padding="6,6"
                            Click="BtnSendFile_Click"
-                           ToolTip="通过 BLE 握手 + 热点/局域网高速传输文件到手机">
+                           ToolTip="点击选择文件，或直接将文件拖入此面板无网快传到手机">
                     <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                         <ui:SymbolIcon Symbol="Share20"
                                        FontSize="18"
                                        HorizontalAlignment="Center"/>
-                        <TextBlock Text="无网快传文件"
+                        <TextBlock Text="无网快传"
+                                   FontSize="12"
+                                   Margin="0,5,0,0"
+                                   HorizontalAlignment="Center"/>
+                    </StackPanel>
+                </ui:Button>
+
+                <ui:Button x:Name="BtnFindPhone"
+                           Grid.Column="4"
+                           IsEnabled="False"
+                           Appearance="Secondary"
+                           Height="60"
+                           HorizontalAlignment="Stretch"
+                           HorizontalContentAlignment="Center"
+                           VerticalContentAlignment="Center"
+                           CornerRadius="8"
+                           Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                           BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                           BorderThickness="1"
+                           Padding="6,6"
+                           Click="BtnFindPhone_Click"
+                           ToolTip="让手机最大音量响铃并闪烁闪光灯以快速找回">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <ui:SymbolIcon x:Name="IconFindPhone"
+                                       Symbol="Alert20"
+                                       FontSize="18"
+                                       HorizontalAlignment="Center"/>
+                        <TextBlock x:Name="TbFindPhoneLabel"
+                                   Text="找手机"
                                    FontSize="12"
                                    Margin="0,5,0,0"
                                    HorizontalAlignment="Center"/>
                     </StackPanel>
                 </ui:Button>
             </Grid>
+
+            <!-- File Transfer Progress Card -->
+            <Border x:Name="BdTransferProgress"
+                    CornerRadius="8"
+                    Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
+                    BorderThickness="1"
+                    Padding="12,10"
+                    Margin="0,0,0,12"
+                    Visibility="Collapsed">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                            <TextBlock x:Name="TbTransferTitle"
+                                       Text=""
+                                       FontSize="12.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextFillColorPrimaryBrush}"
+                                       TextTrimming="CharacterEllipsis"/>
+                            <TextBlock x:Name="TbTransferDetail"
+                                       Text=""
+                                       FontSize="11"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Margin="0,2,0,0"
+                                       TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+                        <ui:Button x:Name="BtnCancelTransfer"
+                                   Grid.Column="1"
+                                   Appearance="Secondary"
+                                   Content="取消"
+                                   Height="26"
+                                   Padding="10,0"
+                                   CornerRadius="6"
+                                   FontSize="11.5"
+                                   Margin="8,0,0,0"
+                                   VerticalAlignment="Center"
+                                   Click="BtnCancelTransfer_Click"/>
+                    </Grid>
+                    <ProgressBar x:Name="PbTransfer"
+                                 Height="5"
+                                 Margin="0,8,0,0"
+                                 Minimum="0"
+                                 Maximum="100"
+                                 Value="0"/>
+                </StackPanel>
+            </Border>
 
             <!-- Bluetooth Management Header -->
             <Grid Margin="0,0,0,8">
@@ -270,11 +379,36 @@
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
 
-                <ui:TextBlock Grid.Column="0"
-                              Text="蓝牙设备"
-                              FontTypography="BodyStrong"
-                              FontSize="13"
-                              VerticalAlignment="Center"/>
+                <ui:Button x:Name="BtnToggleDevices"
+                           Grid.Column="0"
+                           Appearance="Transparent"
+                           BorderThickness="0"
+                           Height="30"
+                           Padding="6,0"
+                           Margin="-6,0,6,0"
+                           CornerRadius="6"
+                           HorizontalAlignment="Left"
+                           Click="BtnToggleDevices_Click"
+                           ToolTip="展开或收起蓝牙设备列表">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <ui:TextBlock Text="蓝牙设备"
+                                      FontTypography="BodyStrong"
+                                      FontSize="13"
+                                      VerticalAlignment="Center"/>
+                        <TextBlock x:Name="TbDevicesSummary"
+                                   Text=""
+                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                   FontSize="11.5"
+                                   Margin="6,0,0,0"
+                                   VerticalAlignment="Center"/>
+                        <ui:SymbolIcon x:Name="IconDevicesChevron"
+                                       Symbol="ChevronUp20"
+                                       FontSize="12"
+                                       Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                       Margin="4,0,0,0"
+                                       VerticalAlignment="Center"/>
+                    </StackPanel>
+                </ui:Button>
 
                 <ui:Button x:Name="BtnScan"
                            Grid.Column="1"
@@ -315,7 +449,8 @@
             </Grid>
 
             <!-- Discovered Devices List -->
-            <Border CornerRadius="8"
+            <Border x:Name="BdDevicesContainer"
+                    CornerRadius="8"
                     Background="{DynamicResource CardBackgroundFillColorDefaultBrush}"
                     BorderBrush="{DynamicResource ControlStrokeColorDefaultBrush}"
                     BorderThickness="1"
@@ -358,7 +493,7 @@
                         </ListBox.ItemContainerStyle>
                         <ListBox.ItemTemplate>
                             <DataTemplate>
-                                <Grid>
+                                <Grid ToolTip="{Binding DetailToolTip}">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*"/>
                                         <ColumnDefinition Width="Auto"/>
@@ -381,7 +516,21 @@
                                                Tag="{Binding}"
                                                Click="BtnConnectItem_Click"
                                                VerticalAlignment="Center"
-                                               Margin="8,0,0,0"/>
+                                               Margin="8,0,0,0"
+                                               Visibility="{Binding ConnectButtonVisibility}"/>
+                                    <Border Grid.Column="1"
+                                            CornerRadius="10"
+                                            Padding="10,3"
+                                            Margin="8,0,0,0"
+                                            VerticalAlignment="Center"
+                                            Background="{DynamicResource SubtleFillColorSecondaryBrush}"
+                                            Visibility="{Binding StatusBadgeVisibility}">
+                                        <TextBlock Text="{Binding StatusBadgeText}"
+                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                                                   FontSize="11.5"
+                                                   FontWeight="SemiBold"
+                                                   VerticalAlignment="Center"/>
+                                    </Border>
                                 </Grid>
                             </DataTemplate>
                         </ListBox.ItemTemplate>
@@ -457,14 +606,26 @@
                            ToolTip="设置"
                            Click="BtnSettings_Click"/>
 
-                <TextBlock x:Name="TbWifiStatus"
-                           Grid.Column="1"
-                           Text=""
-                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"
-                           FontSize="11.5"
-                           VerticalAlignment="Center"
-                           Margin="8,0"
-                           TextTrimming="CharacterEllipsis"/>
+                <Grid Grid.Column="1" Margin="8,0" VerticalAlignment="Center">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <ui:SymbolIcon x:Name="IconFooterStatus"
+                                   Grid.Column="0"
+                                   Symbol="Info20"
+                                   FontSize="13"
+                                   Margin="0,0,5,0"
+                                   VerticalAlignment="Center"
+                                   Visibility="Collapsed"/>
+                    <TextBlock x:Name="TbWifiStatus"
+                               Grid.Column="1"
+                               Text=""
+                               Foreground="{DynamicResource TextFillColorSecondaryBrush}"
+                               FontSize="11.5"
+                               VerticalAlignment="Center"
+                               TextTrimming="CharacterEllipsis"/>
+                </Grid>
 
                 <ui:Button x:Name="BtnExit"
                            Grid.Column="2"

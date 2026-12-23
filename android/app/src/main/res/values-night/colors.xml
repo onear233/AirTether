@@ -24,4 +24,35 @@
 
     <color name="status_red">#F87171</color>
     <color name="status_red_soft">#3A1B1F</color>
+
+    <color name="status_neutral">#94A3B8</color>
+    <color name="status_neutral_soft">#232D3B</color>
+    <color name="hero_card_stroke_connected">#4534D399</color>
+
+    <!-- Material 3 Dark Color Roles (Brand Blue) -->
+    <color name="md_theme_primary">#58A6FF</color>
+    <color name="md_theme_onPrimary">#00315B</color>
+    <color name="md_theme_primaryContainer">#004881</color>
+    <color name="md_theme_onPrimaryContainer">#D6E8FA</color>
+    <color name="md_theme_secondary">#9ECAFF</color>
+    <color name="md_theme_onSecondary">#053259</color>
+    <color name="md_theme_secondaryContainer">#1E3652</color>
+    <color name="md_theme_onSecondaryContainer">#D6E8FA</color>
+    <color name="md_theme_tertiary">#5EEAD4</color>
+    <color name="md_theme_onTertiary">#003731</color>
+    <color name="md_theme_tertiaryContainer">#005047</color>
+    <color name="md_theme_onTertiaryContainer">#99F6E4</color>
+    <color name="md_theme_error">#F87171</color>
+    <color name="md_theme_onError">#690005</color>
+    <color name="md_theme_errorContainer">#3A1B1F</color>
+    <color name="md_theme_onErrorContainer">#FECACA</color>
+    <color name="md_theme_surfaceVariant">#232D3B</color>
+    <color name="md_theme_onSurfaceVariant">#94A3B8</color>
+    <color name="md_theme_surfaceContainerLowest">#0A0E14</color>
+    <color name="md_theme_surfaceContainerLow">#12171F</color>
+    <color name="md_theme_surfaceContainer">#161C24</color>
+    <color name="md_theme_surfaceContainerHigh">#1E2631</color>
+    <color name="md_theme_surfaceContainerHighest">#26303E</color>
+    <color name="md_theme_outline">#475569</color>
+    <color name="md_theme_outlineVariant">#2B3645</color>
 </resources>

@@ -268,6 +268,46 @@ public sealed class IncomingCallNotifier
         }
     }
 
+    public void ShowOtpToast(string code, string appName, string preview, string deviceName, Action<string> onRecopy)
+    {
+        EnsureRegistered();
+        try
+        {
+            string escCode = EscapeXmlSafe(code);
+            string escApp = EscapeXmlSafe(string.IsNullOrWhiteSpace(appName) ? "短信" : appName);
+            string escDevice = EscapeXmlSafe(string.IsNullOrWhiteSpace(deviceName) ? "手机" : deviceName);
+            string bodyText = string.IsNullOrWhiteSpace(preview)
+                ? "可直接按 Ctrl+V 粘贴使用"
+                : (preview.Length > 120 ? preview[..120] + "..." : preview);
+            string escBody = EscapeXmlSafe(bodyText);
+
+            string xmlString = $"""
+                <toast>
+                    <visual>
+                        <binding template="ToastGeneric">
+                            <text>已复制验证码：{escCode}</text>
+                            <text>{escBody}</text>
+                            <text placement="attribution">验证码秒传 · {escApp} · 来自 {escDevice}</text>
+                        </binding>
+                    </visual>
+                    <actions>
+                        <action content="再次复制 ({escCode})" arguments="action=recopy_otp" activationType="foreground"/>
+                    </actions>
+                </toast>
+                """;
+
+            var xmlDoc = new XmlDocument();
+            xmlDoc.LoadXml(xmlString);
+            var toast = new ToastNotification(xmlDoc);
+            toast.Activated += (_, _) => onRecopy(code);
+            ToastNotificationManager.CreateToastNotifier(AppId).Show(toast);
+        }
+        catch
+        {
+            // Ignore
+        }
+    }
+
     public void ShowFileTransferToast(string title, string body, string? folderToOpen = null)
     {
         EnsureRegistered();

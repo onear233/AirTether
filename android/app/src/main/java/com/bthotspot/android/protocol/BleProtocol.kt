@@ -33,7 +33,9 @@ object BleProtocol {
         HOTSPOT_TOGGLE(0x02),
         REFRESH_STATUS(0x03),
         CALL_REJECT(0x04),
-        CALL_SILENCE(0x05);
+        CALL_SILENCE(0x05),
+        FIND_PHONE_START(0x06),
+        FIND_PHONE_STOP(0x07);
 
         companion object {
             fun fromBytes(bytes: ByteArray?): Command? {

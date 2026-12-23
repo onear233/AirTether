@@ -90,10 +90,75 @@ public sealed class BleHotspotClient : IDisposable
         var now = DateTime.UtcNow;
         PruneSeenDevicesIfNeeded(now, force: false);
         var cutoff = now.AddSeconds(-45);
-        return _seenDevices.Values
-            .Where(d => d.HasTargetService && d.LastSeen >= cutoff)
-            .OrderByDescending(d => d.Address == _settings.LastDeviceAddress)
-            .ThenByDescending(d => d.Rssi)
+        var connState = ConnectionState;
+        ulong? connAddr = ConnectedDeviceAddress;
+        string connName = ConnectedDeviceName;
+        ulong? lastAddr = _settings.LastDeviceAddress;
+        string lastName = _settings.LastDeviceName;
+
+        var results = new List<DiscoveredBleDevice>();
+        foreach (var d in _seenDevices.Values)
+        {
+            bool isActive = connAddr.HasValue &&
+                d.Address == connAddr.Value &&
+                connState != BleConnectionState.Disconnected;
+            bool isRecentTarget = d.HasTargetService && d.LastSeen >= cutoff;
+            if (!isActive && !isRecentTarget)
+                continue;
+
+            string resolvedName = d.Name;
+            if (isActive &&
+                (string.IsNullOrWhiteSpace(resolvedName) || resolvedName == "未知设备") &&
+                !string.IsNullOrWhiteSpace(connName))
+            {
+                resolvedName = connName;
+            }
+
+            bool hasRecentRssi = isActive
+                ? (d.Rssi != 0 && d.LastSeen >= cutoff)
+                : d.Rssi != 0;
+
+            bool isLastPaired = (lastAddr.HasValue && d.Address == lastAddr.Value) ||
+                (!string.IsNullOrWhiteSpace(lastName) &&
+                 !string.IsNullOrWhiteSpace(resolvedName) &&
+                 resolvedName != "未知设备" &&
+                 string.Equals(resolvedName, lastName, StringComparison.OrdinalIgnoreCase));
+
+            results.Add(new DiscoveredBleDevice
+            {
+                Address = d.Address,
+                FormattedAddress = d.FormattedAddress,
+                Name = resolvedName,
+                Rssi = d.Rssi,
+                HasTargetService = d.HasTargetService || isActive,
+                LastSeen = d.LastSeen,
+                ItemConnectionState = isActive ? connState : BleConnectionState.Disconnected,
+                IsLastPaired = isLastPaired,
+                HasRecentRssi = hasRecentRssi
+            });
+        }
+
+        if (connState != BleConnectionState.Disconnected &&
+            connAddr.HasValue &&
+            results.All(r => r.Address != connAddr.Value))
+        {
+            results.Add(new DiscoveredBleDevice
+            {
+                Address = connAddr.Value,
+                FormattedAddress = FormatMacAddress(connAddr.Value),
+                Name = string.IsNullOrWhiteSpace(connName) ? "已连接手机" : connName,
+                HasTargetService = true,
+                LastSeen = now,
+                ItemConnectionState = connState,
+                IsLastPaired = true,
+                HasRecentRssi = false
+            });
+        }
+
+        return results
+            .OrderByDescending(d => d.ItemConnectionState != BleConnectionState.Disconnected)
+            .ThenByDescending(d => d.IsLastPaired)
+            .ThenByDescending(d => d.HasRecentRssi ? d.Rssi : short.MinValue)
             .ToList();
     }
 
@@ -621,8 +686,12 @@ public sealed class BleHotspotClient : IDisposable
         {
             Interlocked.Exchange(ref _lastSeenPruneTick, nowTick);
 
+            ulong? activeAddr = ConnectionState != BleConnectionState.Disconnected ? ConnectedDeviceAddress : null;
             foreach (var kv in _seenDevices)
             {
+                if (activeAddr.HasValue && kv.Key == activeAddr.Value)
+                    continue;
+
                 double ageSec = (nowUtc - kv.Value.LastSeen).TotalSeconds;
                 if (ageSec > SeenDevicesMaxAgeSeconds ||
                     (!kv.Value.HasTargetService && ageSec > NonTargetMaxAgeSeconds))
@@ -635,6 +704,7 @@ public sealed class BleHotspotClient : IDisposable
             {
                 int toRemove = _seenDevices.Count - SeenDevicesMaxEntries;
                 var victims = _seenDevices
+                    .Where(kv => !activeAddr.HasValue || kv.Key != activeAddr.Value)
                     .OrderBy(kv => kv.Value.HasTargetService)
                     .ThenBy(kv => kv.Value.LastSeen)
                     .Take(toRemove)
@@ -720,6 +790,10 @@ public sealed class BleHotspotClient : IDisposable
             if (!string.IsNullOrWhiteSpace(dev.Name))
             {
                 ConnectedDeviceName = dev.Name;
+                if (_seenDevices.TryGetValue(address, out var cachedEntry))
+                {
+                    cachedEntry.Name = dev.Name;
+                }
             }
 
             var servicesResult = await dev.GetGattServicesForUuidAsync(

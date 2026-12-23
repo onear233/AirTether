@@ -8,6 +8,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class TransferUiState(
+    val active: Boolean = false,
+    val title: String = "",
+    val detail: String = "",
+    val progress: Int = 0,
+    val indeterminate: Boolean = false
+)
+
 object ServiceStateHolder {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -20,6 +28,9 @@ object ServiceStateHolder {
 
     private val _status = MutableStateFlow(BleProtocol.HotspotStatus())
     val status: StateFlow<BleProtocol.HotspotStatus> = _status.asStateFlow()
+
+    private val _transferState = MutableStateFlow(TransferUiState())
+    val transferState: StateFlow<TransferUiState> = _transferState.asStateFlow()
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -42,10 +53,14 @@ object ServiceStateHolder {
         _status.value = status
     }
 
+    fun setTransferState(state: TransferUiState) {
+        _transferState.value = state
+    }
+
     fun addLog(message: String) {
         val line = "[${timeFormat.format(Date())}] $message"
         val current = _logs.value
-        _logs.value = (listOf(line) + current).take(100)
+        _logs.value = (current + line).takeLast(150)
     }
 
     fun clearLogs() {

@@ -3,6 +3,9 @@
 .kotlin/
 **/build/
 android/local.properties
+android/keystore.properties
+*.jks
+*.keystore
 *.apk
 *.aab
 *.ap_

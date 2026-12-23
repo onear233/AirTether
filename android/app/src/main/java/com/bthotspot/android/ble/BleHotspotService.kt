@@ -36,9 +36,12 @@ import android.os.ParcelUuid
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.bthotspot.android.MainActivity
+import com.bthotspot.android.R
+import com.bthotspot.android.find.FindPhoneManager
 import com.bthotspot.android.hotspot.HotspotController
 import com.bthotspot.android.monitor.PhoneStateMonitor
 import com.bthotspot.android.notification.AirTetherNotificationListener
+import com.bthotspot.android.notification.NotificationMirrorPrefs
 import com.bthotspot.android.protocol.BleFrameCodec
 import com.bthotspot.android.protocol.BleProtocol
 import com.bthotspot.android.transfer.FileTransferManager
@@ -63,9 +66,14 @@ class BleHotspotService : Service() {
     companion object {
         const val ACTION_START = "com.bthotspot.android.ACTION_START"
         const val ACTION_STOP = "com.bthotspot.android.ACTION_STOP"
+        const val ACTION_STOP_FIND_PHONE = "com.bthotspot.android.ACTION_STOP_FIND_PHONE"
+        const val ACTION_SEND_SHARED_FILES = "com.bthotspot.android.ACTION_SEND_SHARED_FILES"
+        const val EXTRA_COPY_CLIP_TEXT = "com.bthotspot.android.EXTRA_COPY_CLIP_TEXT"
+        const val EXTRA_SHARED_URIS = "com.bthotspot.android.EXTRA_SHARED_URIS"
         private const val CHANNEL_ID = "ble_hotspot_channel"
         private const val ALERT_CHANNEL_ID = "airtether_alerts_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val FIND_PHONE_NOTIF_ID = 1002
 
         @Volatile
         private var activeInstance: BleHotspotService? = null
@@ -86,8 +94,12 @@ class BleHotspotService : Service() {
 
         fun sendFileToPc(uri: Uri): Boolean {
             val svc = activeInstance ?: return false
-            svc.startOutgoingFileTransfer(uri)
+            svc.enqueueOutgoingFileTransfers(listOf(uri))
             return true
+        }
+
+        fun syncPeerCapabilities() {
+            activeInstance?.sendPeerCapabilitiesToPc()
         }
     }
 
@@ -96,6 +108,7 @@ class BleHotspotService : Service() {
     private lateinit var hotspotController: HotspotController
     private lateinit var phoneStateMonitor: PhoneStateMonitor
     private lateinit var fileTransferManager: FileTransferManager
+    private lateinit var findPhoneManager: FindPhoneManager
 
     private val frameCodec = BleFrameCodec()
     private val alertNotifId = AtomicInteger(2000)
@@ -116,6 +129,9 @@ class BleHotspotService : Service() {
 
     private val gattNotifyMutex = Mutex()
     private val pendingNotifyAck = ConcurrentHashMap<String, CompletableDeferred<Int>>()
+    private val outgoingFileQueue = ArrayDeque<Uri>()
+    private var outgoingQueueJob: Job? = null
+    private var pendingOutgoingAck: CompletableDeferred<Unit>? = null
     private var advDowngradeJob: Job? = null
 
     private var isAdvertisingStarted = false
@@ -151,6 +167,9 @@ class BleHotspotService : Service() {
         hotspotController = HotspotController(this)
         phoneStateMonitor = PhoneStateMonitor(this, hotspotController)
         fileTransferManager = FileTransferManager(this, hotspotController)
+        findPhoneManager = FindPhoneManager(this, serviceScope) { ringing ->
+            onFindPhoneStateChanged(ringing)
+        }
         AirTetherNotificationListener.onMirrorJsonReady = { json ->
             sendEventJsonToPc(json)
         }
@@ -158,10 +177,28 @@ class BleHotspotService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            ServiceStateHolder.addLog("收到停止服务指令")
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> {
+                ServiceStateHolder.addLog("收到停止服务指令")
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_STOP_FIND_PHONE -> {
+                findPhoneManager.stopRinging()
+                return START_STICKY
+            }
+            ACTION_SEND_SHARED_FILES -> {
+                if (!isServiceInitialized) {
+                    startForegroundWithNotification("正在处理分享任务...")
+                }
+                val uris = extractSharedUrisFromIntent(intent)
+                if (uris.isNotEmpty() && isServiceInitialized && connectedDevices.isNotEmpty()) {
+                    enqueueOutgoingFileTransfers(uris)
+                } else if (uris.isNotEmpty()) {
+                    ServiceStateHolder.addLog("收到系统分享文件，但当前未连接电脑")
+                }
+                return START_STICKY
+            }
         }
 
         startForegroundWithNotification("正在初始化 BLE 服务...")
@@ -192,6 +229,12 @@ class BleHotspotService : Service() {
         super.onDestroy()
         if (activeInstance === this) activeInstance = null
         AirTetherNotificationListener.onMirrorJsonReady = null
+        outgoingQueueJob?.cancel()
+        outgoingQueueJob = null
+        pendingOutgoingAck?.complete(Unit)
+        pendingOutgoingAck = null
+        outgoingFileQueue.clear()
+        findPhoneManager.stopRinging()
         fileTransferManager.stopServer()
         unregisterBluetoothStateReceiver()
         stopBleServerAndAdvertising()
@@ -280,7 +323,7 @@ class BleHotspotService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setSmallIcon(R.drawable.ic_stat_airtether)
             .setContentTitle("AirTether 服务运行中")
             .setContentText(contentText)
             .setContentIntent(pendingIntent)
@@ -738,6 +781,9 @@ class BleHotspotService : Service() {
                                     notifyDeviceSerialized(server, device, char, payload)
                                 }
                             }
+                            BleProtocol.EVENT_UP_CHAR_UUID -> {
+                                sendPeerCapabilitiesToPc()
+                            }
                         }
                     }
                 }
@@ -829,8 +875,27 @@ class BleHotspotService : Service() {
                     val res = hotspotController.silenceIncomingCall()
                     ServiceStateHolder.addLog(if (res.success) "已静音来电铃声" else "静音失败: ${res.error}")
                 }
+                BleProtocol.Command.FIND_PHONE_START -> {
+                    ServiceStateHolder.addLog("收到远程指令: 寻找手机响铃 ($fromAddress)")
+                    findPhoneManager.startRinging()
+                }
+                BleProtocol.Command.FIND_PHONE_STOP -> {
+                    ServiceStateHolder.addLog("收到远程指令: 停止寻找手机 ($fromAddress)")
+                    findPhoneManager.stopRinging()
+                }
             }
         }
+    }
+
+    fun sendPeerCapabilitiesToPc() {
+        if (subscribedEventDevices.isEmpty()) return
+        val json = JSONObject().apply {
+            put("t", "peer_caps")
+            put("notifMirror", NotificationMirrorPrefs.isEnabled(this@BleHotspotService))
+            put("notifAccess", NotificationMirrorPrefs.hasNotificationAccess(this@BleHotspotService))
+            put("otpSync", NotificationMirrorPrefs.isOtpSyncEnabled(this@BleHotspotService))
+        }.toString()
+        sendEventJsonToPc(json)
     }
 
     fun sendEventJsonToPc(json: String) {
@@ -851,16 +916,59 @@ class BleHotspotService : Service() {
         }
     }
 
-    private fun startOutgoingFileTransfer(uri: Uri) {
-        serviceScope.launch {
-            val transfer = fileTransferManager.startOutgoingFile(uri)
-            if (transfer == null) {
-                ServiceStateHolder.addLog("启动文件快传服务失败")
-                return@launch
+    private fun extractSharedUrisFromIntent(intent: Intent): List<Uri> {
+        val uris = LinkedHashSet<Uri>()
+        @Suppress("DEPRECATION")
+        val extraList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(EXTRA_SHARED_URIS, Uri::class.java)
+        } else {
+            intent.getParcelableArrayListExtra(EXTRA_SHARED_URIS)
+        }
+        if (extraList != null) {
+            uris.addAll(extraList)
+        }
+        val clip = intent.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
             }
-            phoneStateMonitor.refreshSnapshot()
-            notifyAllSubscribed(phoneStateMonitor.status.value)
-            sendEventJsonToPc(transfer.toJson())
+        }
+        return uris.toList()
+    }
+
+    private fun enqueueOutgoingFileTransfers(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        serviceScope.launch {
+            uris.forEach { outgoingFileQueue.addLast(it) }
+            if (outgoingQueueJob?.isActive == true) return@launch
+
+            outgoingQueueJob = serviceScope.launch {
+                try {
+                    while (outgoingFileQueue.isNotEmpty()) {
+                        val uri = outgoingFileQueue.removeFirst()
+                        val transfer = fileTransferManager.startOutgoingFile(uri)
+                        if (transfer == null) {
+                            ServiceStateHolder.addLog("启动文件快传服务失败")
+                            continue
+                        }
+                        phoneStateMonitor.refreshSnapshot()
+                        notifyAllSubscribed(phoneStateMonitor.status.value)
+
+                        val ack = CompletableDeferred<Unit>()
+                        pendingOutgoingAck = ack
+                        sendEventJsonToPc(transfer.toJson())
+
+                        withTimeoutOrNull(125_000L) { ack.await() }
+                        if (pendingOutgoingAck === ack) {
+                            pendingOutgoingAck = null
+                        }
+                    }
+                } finally {
+                    fileTransferManager.finishBatchCleanup()
+                    phoneStateMonitor.refreshSnapshot()
+                    notifyAllSubscribed(phoneStateMonitor.status.value)
+                }
+            }
         }
     }
 
@@ -889,7 +997,9 @@ class BleHotspotService : Service() {
                     }
                 }
                 "xfer_done" -> {
-                    fileTransferManager.onTransferCompletedByPc()
+                    val hasMore = outgoingFileQueue.isNotEmpty()
+                    fileTransferManager.onTransferCompletedByPc(hasMoreQueued = hasMore)
+                    pendingOutgoingAck?.complete(Unit)
                     phoneStateMonitor.refreshSnapshot()
                     notifyAllSubscribed(phoneStateMonitor.status.value)
                 }
@@ -916,6 +1026,40 @@ class BleHotspotService : Service() {
         }
     }
 
+    private fun onFindPhoneStateChanged(ringing: Boolean) {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (ringing) {
+            val stopIntent = Intent(this, BleHotspotService::class.java).apply {
+                action = ACTION_STOP_FIND_PHONE
+            }
+            val stopPi = PendingIntent.getService(
+                this,
+                FIND_PHONE_NOTIF_ID,
+                stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val notif = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
+                .setSmallIcon(R.drawable.ic_stat_alarm)
+                .setContentTitle("正在寻找此手机")
+                .setContentText("电脑端已触发响铃与闪光灯，点击此处立即停止")
+                .setPriority(NotificationCompat.PRIORITY_MAX)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setOngoing(true)
+                .setContentIntent(stopPi)
+                .addAction(0, "已找到，停止响铃", stopPi)
+                .build()
+            nm.notify(FIND_PHONE_NOTIF_ID, notif)
+        } else {
+            nm.cancel(FIND_PHONE_NOTIF_ID)
+        }
+
+        val stateJson = JSONObject().apply {
+            put("t", "find_state")
+            put("ringing", ringing)
+        }.toString()
+        sendEventJsonToPc(stateJson)
+    }
+
     private fun postClipboardNotification(text: String, isUrl: Boolean) {
         val nm = getSystemService(NotificationManager::class.java)
         val openIntent = if (isUrl) {
@@ -925,6 +1069,7 @@ class BleHotspotService : Service() {
         } else {
             Intent(this, MainActivity::class.java).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(EXTRA_COPY_CLIP_TEXT, text)
             }
         }
         val pi = PendingIntent.getActivity(
@@ -934,20 +1079,32 @@ class BleHotspotService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val copyIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            putExtra(EXTRA_COPY_CLIP_TEXT, text)
+        }
+        val copyPi = PendingIntent.getActivity(
+            this,
+            alertNotifId.incrementAndGet(),
+            copyIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle(if (isUrl) "收到电脑网页链接（点击打开）" else "已同步电脑剪贴板")
+            .setSmallIcon(R.drawable.ic_stat_airtether)
+            .setContentTitle(if (isUrl) "收到电脑网页链接（点击打开）" else "收到电脑剪贴板内容")
             .setContentText(text.take(120))
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.take(400)))
             .setAutoCancel(true)
             .setContentIntent(pi)
+            .addAction(0, "复制到剪贴板", copyPi)
         nm.notify(alertNotifId.incrementAndGet(), builder.build())
     }
 
     private fun postTransferNotification(title: String, body: String) {
         val nm = getSystemService(NotificationManager::class.java)
         val builder = NotificationCompat.Builder(this, ALERT_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_transfer_done)
             .setContentTitle(title)
             .setContentText(body)
             .setAutoCancel(true)

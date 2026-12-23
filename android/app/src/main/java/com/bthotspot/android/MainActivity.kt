@@ -1,27 +1,43 @@
 package com.bthotspot.android
 
 import android.Manifest
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.core.widget.ImageViewCompat
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.lifecycleScope
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.bthotspot.android.ble.BleHotspotService
 import com.bthotspot.android.ble.ServiceStateHolder
 import com.bthotspot.android.databinding.ActivityMainBinding
@@ -29,19 +45,42 @@ import com.bthotspot.android.hotspot.HotspotController
 import com.bthotspot.android.hotspot.HotspotMode
 import com.bthotspot.android.monitor.PhoneStateMonitor
 import com.bthotspot.android.notification.NotificationMirrorPrefs
-import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.bottomsheet.BottomSheetBehavior
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.google.android.material.checkbox.MaterialCheckBox
+import com.google.android.material.snackbar.Snackbar
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import rikka.shizuku.Shizuku
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val KEY_SELECTED_TAB = "selected_tab_id"
+    }
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var hotspotController: HotspotController
     private var localMonitor: PhoneStateMonitor? = null
     private var rootAvailable: Boolean? = null
+    private var isHotspotCommandInFlight = false
+    private var latestHotspotEnabled = false
+    private var latestHotspotTransitioning = false
+    private var isLoadingWhitelist = false
+    private var currentTabId = R.id.nav_home
+    private var activeLogsDialog: BottomSheetDialog? = null
+    private var activeLogsCountView: TextView? = null
+    private var activeLogsTextView: TextView? = null
+    private var activeLogsScrollView: android.widget.ScrollView? = null
+
+    private val backToHomeCallback = object : OnBackPressedCallback(false) {
+        override fun handleOnBackPressed() {
+            binding.bottomNav.selectedItemId = R.id.nav_home
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -90,6 +129,17 @@ class MainActivity : AppCompatActivity() {
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
 
         setupUi()
+        onBackPressedDispatcher.addCallback(this, backToHomeCallback)
+        if (savedInstanceState != null) {
+            val savedTabId = savedInstanceState.getInt(KEY_SELECTED_TAB, R.id.nav_home)
+            if (savedTabId == R.id.nav_settings) {
+                binding.bottomNav.selectedItemId = savedTabId
+            } else {
+                showTab(R.id.nav_home, animate = false)
+            }
+        } else {
+            showTab(R.id.nav_home, animate = false)
+        }
         observeState()
         updateAuthAndModeUi()
         updateNotifMirrorUi()
@@ -97,10 +147,16 @@ class MainActivity : AppCompatActivity() {
         handleIncomingShareIntent(intent)
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putInt(KEY_SELECTED_TAB, binding.bottomNav.selectedItemId)
+    }
+
     override fun onResume() {
         super.onResume()
         updateNotifMirrorUi()
         updateBatteryOptButtonText()
+        BleHotspotService.syncPeerCapabilities()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -157,39 +213,78 @@ class MainActivity : AppCompatActivity() {
         hotspotController.unbind(killDaemon = !ServiceStateHolder.isRunning.value)
     }
 
+    private fun showTab(tabId: Int, animate: Boolean) {
+        val targetView = when (tabId) {
+            R.id.nav_settings -> binding.tabSettings.root
+            else -> binding.tabDashboard.root
+        }
+        val wasDifferent = currentTabId != tabId
+        currentTabId = tabId
+        backToHomeCallback.isEnabled = tabId != R.id.nav_home
+
+        when (tabId) {
+            R.id.nav_settings -> {
+                binding.tvTopTitle.setText(R.string.title_settings)
+                binding.tvTopSubtitle.setText(R.string.subtitle_settings)
+            }
+            else -> {
+                binding.tvTopTitle.setText(R.string.title_dashboard)
+                binding.tvTopSubtitle.setText(R.string.subtitle_dashboard)
+            }
+        }
+
+        listOf(binding.tabDashboard.root, binding.tabSettings.root).forEach { v ->
+            v.animate().cancel()
+            v.visibility = if (v === targetView) View.VISIBLE else View.GONE
+            if (v !== targetView) {
+                v.alpha = 1f
+                v.translationY = 0f
+            }
+        }
+
+        if (animate && wasDifferent) {
+            val offsetPx = 6f * resources.displayMetrics.density
+            targetView.alpha = 0f
+            targetView.translationY = offsetPx
+            targetView.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(150L)
+                .start()
+        } else {
+            targetView.alpha = 1f
+            targetView.translationY = 0f
+        }
+    }
+
+    private fun showAnchoredSnackbar(message: String) {
+        Snackbar.make(binding.root, message, Snackbar.LENGTH_SHORT)
+            .setAnchorView(binding.bottomNav)
+            .show()
+    }
+
     private fun setupUi() {
         binding.bottomNav.setOnItemSelectedListener { item ->
             when (item.itemId) {
-                R.id.nav_home -> {
-                    binding.tabDashboard.visibility = View.VISIBLE
-                    binding.tabLogs.visibility = View.GONE
-                    binding.tabSettings.visibility = View.GONE
-                    true
-                }
-                R.id.nav_logs -> {
-                    binding.tabDashboard.visibility = View.GONE
-                    binding.tabLogs.visibility = View.VISIBLE
-                    binding.tabSettings.visibility = View.GONE
-                    true
-                }
-                R.id.nav_settings -> {
-                    binding.tabDashboard.visibility = View.GONE
-                    binding.tabLogs.visibility = View.GONE
-                    binding.tabSettings.visibility = View.VISIBLE
+                R.id.nav_home, R.id.nav_settings -> {
+                    showTab(item.itemId, animate = true)
                     true
                 }
                 else -> false
             }
         }
 
+        val dash = binding.tabDashboard
+        val settingsUi = binding.tabSettings
+
         val initialBtnId = when (hotspotController.mode) {
             HotspotMode.AUTO -> R.id.btnModeAuto
             HotspotMode.SHIZUKU -> R.id.btnModeShizuku
             HotspotMode.ROOT -> R.id.btnModeRoot
         }
-        binding.toggleModeGroup.check(initialBtnId)
+        settingsUi.toggleModeGroup.check(initialBtnId)
 
-        binding.toggleModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+        settingsUi.toggleModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             val mode = when (checkedId) {
                 R.id.btnModeRoot -> HotspotMode.ROOT
@@ -203,34 +298,34 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnRequestPerms.setOnClickListener {
+        dash.btnRequestPerms.setOnClickListener {
             requestRuntimePermissions()
         }
 
-        binding.btnRequestShizuku.setOnClickListener {
+        dash.btnRequestShizuku.setOnClickListener {
             requestOrCheckShizuku()
         }
 
-        binding.btnSettingsCheckPerms.setOnClickListener {
+        settingsUi.btnSettingsCheckPerms.setOnClickListener {
             val missing = missingPermissions()
             if (missing.isEmpty()) {
-                Toast.makeText(this, "所有运行时权限均已授予", Toast.LENGTH_SHORT).show()
+                showAnchoredSnackbar("所有运行时权限均已授予")
             } else {
                 requestRuntimePermissions()
             }
         }
 
-        binding.btnSettingsCheckShizuku.setOnClickListener {
+        settingsUi.btnSettingsCheckShizuku.setOnClickListener {
             checkPrivilegesAndSsid()
             requestOrCheckShizuku()
         }
 
-        binding.btnBatteryOptimization.setOnClickListener {
+        settingsUi.btnBatteryOptimization.setOnClickListener {
             openBatteryOptimizationSettings()
         }
         updateBatteryOptButtonText()
 
-        binding.btnToggleService.setOnClickListener {
+        dash.btnToggleService.setOnClickListener {
             if (ServiceStateHolder.isRunning.value) {
                 val intent = Intent(this, BleHotspotService::class.java).apply {
                     action = BleHotspotService.ACTION_STOP
@@ -239,7 +334,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 if (missingPermissions().isNotEmpty()) {
                     requestRuntimePermissions()
-                    Toast.makeText(this, "请先授予所需运行时权限", Toast.LENGTH_SHORT).show()
+                    showAnchoredSnackbar("请先授予所需运行时权限")
                     return@setOnClickListener
                 }
                 val intent = Intent(this, BleHotspotService::class.java).apply {
@@ -249,72 +344,205 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnTestHotspotOn.setOnClickListener { testHotspot(true) }
-        binding.btnTestHotspotOff.setOnClickListener { testHotspot(false) }
+        dash.cardHotspotTile.setOnClickListener { toggleLocalHotspot() }
+        dash.btnToggleHotspotLocal.setOnClickListener { toggleLocalHotspot() }
+        updateLocalHotspotControls(enabled = false, transitioning = false)
 
-        binding.btnSendClipToPc.setOnClickListener {
+        dash.btnSendClipToPc.setOnClickListener {
             if (!ServiceStateHolder.isRunning.value || ServiceStateHolder.connectedCount.value <= 0) {
-                Toast.makeText(this, "请先启动 BLE 服务并连接电脑", Toast.LENGTH_SHORT).show()
+                showAnchoredSnackbar("请先启动 BLE 服务并连接电脑")
                 return@setOnClickListener
             }
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val clipText = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()?.trim() ?: ""
             if (clipText.isBlank()) {
-                Toast.makeText(this, "手机剪贴板为空", Toast.LENGTH_SHORT).show()
+                showAnchoredSnackbar("手机剪贴板为空")
                 return@setOnClickListener
             }
             val isUrl = clipText.startsWith("http://", true) || clipText.startsWith("https://", true)
             if (BleHotspotService.sendClipboardToPc(clipText, openInBrowser = isUrl)) {
-                Toast.makeText(this, "已发送剪贴板到电脑", Toast.LENGTH_SHORT).show()
+                showAnchoredSnackbar("已发送剪贴板到电脑")
             }
         }
 
-        binding.btnSendFileToPc.setOnClickListener {
+        dash.btnSendFileToPc.setOnClickListener {
             if (!ServiceStateHolder.isRunning.value || ServiceStateHolder.connectedCount.value <= 0) {
-                Toast.makeText(this, "请先启动 BLE 服务并连接电脑", Toast.LENGTH_SHORT).show()
+                showAnchoredSnackbar("请先启动 BLE 服务并连接电脑")
                 return@setOnClickListener
             }
             filePickerLauncher.launch(arrayOf("*/*"))
         }
 
-        binding.swNotifMirror.isChecked = NotificationMirrorPrefs.isEnabled(this)
-        binding.swNotifMirror.setOnCheckedChangeListener { _, isChecked ->
+        settingsUi.swNotifMirror.isChecked = NotificationMirrorPrefs.isEnabled(this)
+        settingsUi.swNotifMirror.setOnCheckedChangeListener { _, isChecked ->
             NotificationMirrorPrefs.setEnabled(this, isChecked)
             updateNotifMirrorUi()
+            BleHotspotService.syncPeerCapabilities()
         }
-        binding.btnGrantNotifAccess.setOnClickListener {
+        settingsUi.swOtpSync.isChecked = NotificationMirrorPrefs.isOtpSyncEnabled(this)
+        settingsUi.swOtpSync.setOnCheckedChangeListener { _, isChecked ->
+            NotificationMirrorPrefs.setOtpSyncEnabled(this, isChecked)
+            updateNotifMirrorUi()
+            BleHotspotService.syncPeerCapabilities()
+        }
+        settingsUi.btnGrantNotifAccess.setOnClickListener {
             runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
         }
-        binding.btnEditNotifWhitelist.setOnClickListener {
+        settingsUi.btnEditNotifWhitelist.setOnClickListener {
             showWhitelistPickerDialog()
         }
 
-        binding.etManualSsid.setText(hotspotController.manualSsid)
+        settingsUi.etManualSsid.setText(hotspotController.manualSsid)
         updateSsidInfoText()
 
-        binding.btnRefreshSsid.setOnClickListener {
+        settingsUi.btnRefreshSsid.setOnClickListener {
             triggerAutoSsidRefresh(silent = false)
         }
 
-        binding.btnSaveManualSsid.setOnClickListener {
-            val input = binding.etManualSsid.text?.toString()?.trim() ?: ""
+        settingsUi.btnSaveManualSsid.setOnClickListener {
+            val input = settingsUi.etManualSsid.text?.toString()?.trim() ?: ""
             hotspotController.manualSsid = input
             localMonitor?.refreshSnapshot()
             updateSsidInfoText()
             val msg = if (input.isBlank()) "已清除手动 SSID，将使用自动读取值" else "已保存热点 SSID: $input"
             ServiceStateHolder.addLog(msg)
-            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            showAnchoredSnackbar(msg)
         }
 
-        binding.btnClearLogs.setOnClickListener {
+        settingsUi.tvSettingsAboutVersion.text = "v${getAppVersionName()}"
+
+        settingsUi.rowSettingsLogs.setOnClickListener {
+            showLogsBottomSheet()
+        }
+
+        settingsUi.rowSettingsAbout.setOnClickListener {
+            showAboutBottomSheet()
+        }
+    }
+
+    private fun getAppVersionName(): String {
+        return runCatching {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            info.versionName ?: "1.1.0"
+        }.getOrDefault("1.1.0")
+    }
+
+    private fun showLogsBottomSheet() {
+        activeLogsDialog?.dismiss()
+        val sheetDialog = BottomSheetDialog(this)
+        val sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_logs_sheet, null)
+        sheetDialog.setContentView(sheetView)
+
+        val density = resources.displayMetrics.density
+        val logsContainer = sheetView.findViewById<View>(R.id.sheetLogsContainer)
+        logsContainer.layoutParams = logsContainer.layoutParams.apply {
+            height = (resources.displayMetrics.heightPixels * 0.54f).roundToInt()
+                .coerceIn((280 * density).roundToInt(), (520 * density).roundToInt())
+        }
+
+        val tvCount = sheetView.findViewById<TextView>(R.id.tvSheetLogCount)
+        val tvLogs = sheetView.findViewById<TextView>(R.id.tvSheetLogs)
+        val scrollLogs = sheetView.findViewById<android.widget.ScrollView>(R.id.scrollSheetLogs)
+        val btnCopy = sheetView.findViewById<View>(R.id.btnSheetCopyLogs)
+        val btnShare = sheetView.findViewById<View>(R.id.btnSheetShareLogs)
+        val btnClear = sheetView.findViewById<View>(R.id.btnSheetClearLogs)
+        val btnClose = sheetView.findViewById<View>(R.id.btnSheetCloseLogs)
+
+        activeLogsDialog = sheetDialog
+        activeLogsCountView = tvCount
+        activeLogsTextView = tvLogs
+        activeLogsScrollView = scrollLogs
+
+        renderLogsIntoSheet(ServiceStateHolder.logs.value)
+
+        btnCopy.setOnClickListener {
+            val text = ServiceStateHolder.logs.value.joinToString("\n")
+            if (text.isBlank()) {
+                Toast.makeText(this, "暂无可复制的日志", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("AirTether Logs", text))
+            Toast.makeText(this, "已复制运行日志到剪贴板", Toast.LENGTH_SHORT).show()
+        }
+
+        btnShare.setOnClickListener {
+            val text = ServiceStateHolder.logs.value.joinToString("\n")
+            if (text.isBlank()) {
+                Toast.makeText(this, "暂无可导出的日志", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "AirTether 诊断日志")
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+            runCatching { startActivity(Intent.createChooser(shareIntent, "导出诊断日志")) }
+        }
+
+        btnClear.setOnClickListener {
             ServiceStateHolder.clearLogs()
         }
+
+        btnClose.setOnClickListener { sheetDialog.dismiss() }
+        sheetDialog.setOnDismissListener {
+            if (activeLogsDialog === sheetDialog) {
+                activeLogsDialog = null
+                activeLogsCountView = null
+                activeLogsTextView = null
+                activeLogsScrollView = null
+            }
+        }
+
+        sheetDialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheetDialog.behavior.skipCollapsed = true
+        sheetDialog.show()
+    }
+
+    private fun renderLogsIntoSheet(lines: List<String>) {
+        activeLogsCountView?.text = "${lines.size} 条"
+        activeLogsTextView?.text = if (lines.isEmpty()) getString(R.string.label_empty_logs) else buildColoredLogs(lines)
+        if (lines.isNotEmpty()) {
+            activeLogsScrollView?.post { activeLogsScrollView?.fullScroll(View.FOCUS_DOWN) }
+        }
+    }
+
+    private fun showAboutBottomSheet() {
+        val sheetDialog = BottomSheetDialog(this)
+        val sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_about_sheet, null)
+        sheetDialog.setContentView(sheetView)
+
+        val versionName = getAppVersionName()
+        sheetView.findViewById<TextView>(R.id.tvAboutVersionDetail).text =
+            "版本 $versionName  ·  Android 跨端协同端"
+
+        sheetView.findViewById<View>(R.id.btnAboutGithub).setOnClickListener {
+            val url = getString(R.string.about_github_url)
+            runCatching {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+            }.onFailure {
+                Toast.makeText(this, "无法打开浏览器", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        sheetView.findViewById<View>(R.id.btnAboutClose).setOnClickListener {
+            sheetDialog.dismiss()
+        }
+
+        sheetDialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheetDialog.behavior.skipCollapsed = true
+        sheetDialog.show()
     }
 
     private fun updateBatteryOptButtonText() {
         val pm = getSystemService(PowerManager::class.java)
         val ignored = pm != null && pm.isIgnoringBatteryOptimizations(packageName)
-        binding.btnBatteryOptimization.text = if (ignored) {
+        binding.tabSettings.btnBatteryOptimization.text = if (ignored) {
             "电池优化已设为无限制（后台保活已开启）"
         } else {
             "电池优化设置（建议设为无限制防息屏断连）"
@@ -332,6 +560,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingShareIntent(intent: Intent?) {
+        val copyText = intent?.getStringExtra(BleHotspotService.EXTRA_COPY_CLIP_TEXT)
+        if (!copyText.isNullOrBlank()) {
+            intent.removeExtra(BleHotspotService.EXTRA_COPY_CLIP_TEXT)
+            runCatching {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("AirTether", copyText))
+                Toast.makeText(this, "已复制到手机剪贴板", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+
         if (intent?.action != Intent.ACTION_SEND) return
         val type = intent.type
         // Clear action immediately so configuration changes (e.g. rotation) don't replay the share
@@ -363,7 +602,7 @@ class MainActivity : AppCompatActivity() {
         val enabled = NotificationMirrorPrefs.isEnabled(this)
         val hasAccess = NotificationMirrorPrefs.hasNotificationAccess(this)
         val count = NotificationMirrorPrefs.getWhitelist(this).size
-        binding.tvNotifMirrorStatus.text = when {
+        binding.tabSettings.tvNotifMirrorStatus.text = when {
             !enabled -> "已关闭（白名单已选 $count 个应用）"
             !hasAccess -> "未授予通知使用权，请点击下方按钮开启"
             else -> "已启用 · 正在镜像 $count 个白名单应用通知"
@@ -371,43 +610,175 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showWhitelistPickerDialog() {
+        if (isLoadingWhitelist) return
+        isLoadingWhitelist = true
+        val btnWhitelist = binding.tabSettings.btnEditNotifWhitelist
+        val origText = btnWhitelist.text
+        btnWhitelist.isEnabled = false
+        btnWhitelist.text = "读取应用中..."
+
         lifecycleScope.launch {
-            val apps = withContext(Dispatchers.IO) {
-                val pm = packageManager
-                val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                val resolved = pm.queryIntentActivities(launcherIntent, 0)
-                val unique = LinkedHashMap<String, String>()
-                for (ri in resolved) {
-                    val pkg = ri.activityInfo?.packageName ?: continue
-                    if (pkg == packageName) continue
-                    val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
-                    unique[pkg] = label
+            try {
+                val current = NotificationMirrorPrefs.getWhitelist(this@MainActivity).toMutableSet()
+                val apps = withContext(Dispatchers.IO) {
+                    val pm = packageManager
+                    val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                    val resolved = pm.queryIntentActivities(launcherIntent, 0)
+                    val unique = LinkedHashMap<String, String>()
+                    for (ri in resolved) {
+                        val pkg = ri.activityInfo?.packageName ?: continue
+                        if (pkg == packageName) continue
+                        val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                        unique[pkg] = label
+                    }
+                    unique.entries
+                        .map { WhitelistAppItem(pkg = it.key, label = it.value) }
+                        .sortedWith(
+                            compareByDescending<WhitelistAppItem> { current.contains(it.pkg) }
+                                .thenBy { it.label.lowercase() }
+                        )
                 }
-                unique.entries.sortedBy { it.value.lowercase() }
-            }
 
-            if (apps.isEmpty()) {
-                Toast.makeText(this@MainActivity, "未读取到可选择的应用列表", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-
-            val current = NotificationMirrorPrefs.getWhitelist(this@MainActivity).toMutableSet()
-            val labels = apps.map { "${it.value} (${it.key})" }.toTypedArray()
-            val checked = apps.map { current.contains(it.key) }.toBooleanArray()
-
-            MaterialAlertDialogBuilder(this@MainActivity)
-                .setTitle("选择要镜像到电脑的应用")
-                .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
-                    val pkg = apps[which].key
-                    if (isChecked) current.add(pkg) else current.remove(pkg)
+                if (apps.isEmpty()) {
+                    showAnchoredSnackbar("未读取到可选择的应用列表")
+                    return@launch
                 }
-                .setNegativeButton("取消", null)
-                .setPositiveButton("保存") { _, _ ->
+
+                val sheetDialog = BottomSheetDialog(this@MainActivity)
+                val sheetView = LayoutInflater.from(this@MainActivity)
+                    .inflate(R.layout.dialog_whitelist_sheet, null)
+                sheetDialog.setContentView(sheetView)
+
+                val density = resources.displayMetrics.density
+                val listContainer = sheetView.findViewById<View>(R.id.sheetListContainer)
+                listContainer.layoutParams = listContainer.layoutParams.apply {
+                    height = (resources.displayMetrics.heightPixels * 0.56f).roundToInt()
+                        .coerceIn((280 * density).roundToInt(), (520 * density).roundToInt())
+                }
+
+                val tvSelectedCount = sheetView.findViewById<TextView>(R.id.tvSheetSelectedCount)
+                val btnClearAll = sheetView.findViewById<View>(R.id.btnSheetClearAll)
+                val etSearch = sheetView.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.etSheetSearch)
+                val rvApps = sheetView.findViewById<RecyclerView>(R.id.rvSheetApps)
+                val tvEmpty = sheetView.findViewById<TextView>(R.id.tvSheetEmpty)
+                val btnCancel = sheetView.findViewById<View>(R.id.btnSheetCancel)
+                val btnSave = sheetView.findViewById<View>(R.id.btnSheetSave)
+
+                fun refreshCount() {
+                    tvSelectedCount.text = "已选 ${current.size} 个"
+                }
+
+                val iconCache = HashMap<String, Drawable>()
+                val adapter = WhitelistAppAdapter(
+                    selected = current,
+                    iconProvider = { pkg ->
+                        iconCache.getOrPut(pkg) {
+                            runCatching { packageManager.getApplicationIcon(pkg) }
+                                .getOrElse {
+                                    ContextCompat.getDrawable(this@MainActivity, android.R.drawable.sym_def_app_icon)!!
+                                }
+                        }
+                    },
+                    onToggle = { refreshCount() }
+                )
+
+                rvApps.layoutManager = LinearLayoutManager(this@MainActivity)
+                rvApps.adapter = adapter
+
+                fun applyFilter(rawQuery: String) {
+                    val q = rawQuery.trim().lowercase()
+                    val filtered = if (q.isEmpty()) {
+                        apps
+                    } else {
+                        apps.filter {
+                            it.label.lowercase().contains(q) || it.pkg.lowercase().contains(q)
+                        }
+                    }
+                    adapter.submitList(filtered)
+                    tvEmpty.visibility = if (filtered.isEmpty()) View.VISIBLE else View.GONE
+                    rvApps.visibility = if (filtered.isEmpty()) View.GONE else View.VISIBLE
+                }
+
+                refreshCount()
+                applyFilter("")
+
+                etSearch.doAfterTextChanged { text ->
+                    applyFilter(text?.toString().orEmpty())
+                }
+
+                btnClearAll.setOnClickListener {
+                    current.clear()
+                    refreshCount()
+                    adapter.notifyDataSetChanged()
+                }
+
+                btnCancel.setOnClickListener { sheetDialog.dismiss() }
+                btnSave.setOnClickListener {
                     NotificationMirrorPrefs.setWhitelist(this@MainActivity, current)
                     updateNotifMirrorUi()
-                    Toast.makeText(this@MainActivity, "已保存 ${current.size} 个白名单应用", Toast.LENGTH_SHORT).show()
+                    BleHotspotService.syncPeerCapabilities()
+                    sheetDialog.dismiss()
+                    showAnchoredSnackbar("已保存 ${current.size} 个白名单应用")
                 }
-                .show()
+
+                sheetDialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+                sheetDialog.behavior.skipCollapsed = true
+                sheetDialog.show()
+            } finally {
+                isLoadingWhitelist = false
+                btnWhitelist.isEnabled = true
+                btnWhitelist.text = origText
+            }
+        }
+    }
+
+    private data class WhitelistAppItem(val pkg: String, val label: String)
+
+    private class WhitelistAppAdapter(
+        private val selected: MutableSet<String>,
+        private val iconProvider: (String) -> Drawable,
+        private val onToggle: () -> Unit
+    ) : RecyclerView.Adapter<WhitelistAppAdapter.AppViewHolder>() {
+
+        private var items: List<WhitelistAppItem> = emptyList()
+
+        fun submitList(newItems: List<WhitelistAppItem>) {
+            items = newItems
+            notifyDataSetChanged()
+        }
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): AppViewHolder {
+            val view = LayoutInflater.from(parent.context)
+                .inflate(R.layout.item_whitelist_app, parent, false)
+            return AppViewHolder(view)
+        }
+
+        override fun getItemCount(): Int = items.size
+
+        override fun onBindViewHolder(holder: AppViewHolder, position: Int) {
+            val item = items[position]
+            holder.tvLabel.text = item.label
+            holder.tvPkg.text = item.pkg
+            holder.ivIcon.setImageDrawable(iconProvider(item.pkg))
+            holder.cbSelected.isChecked = selected.contains(item.pkg)
+
+            holder.itemView.setOnClickListener {
+                val nowChecked = !selected.contains(item.pkg)
+                if (nowChecked) {
+                    selected.add(item.pkg)
+                } else {
+                    selected.remove(item.pkg)
+                }
+                holder.cbSelected.isChecked = nowChecked
+                onToggle()
+            }
+        }
+
+        class AppViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
+            val ivIcon: ImageView = itemView.findViewById(R.id.ivAppIcon)
+            val tvLabel: TextView = itemView.findViewById(R.id.tvAppLabel)
+            val tvPkg: TextView = itemView.findViewById(R.id.tvAppPkg)
+            val cbSelected: MaterialCheckBox = itemView.findViewById(R.id.cbAppSelected)
         }
     }
 
@@ -462,7 +833,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateSsidInfoText() {
         val auto = hotspotController.cachedAutoSsid
         val manual = hotspotController.manualSsid
-        binding.tvAutoSsidInfo.text = when {
+        binding.tabSettings.tvAutoSsidInfo.text = when {
             manual.isNotBlank() && auto.isNotBlank() ->
                 "当前生效: $manual (手动指定) · 系统读取: $auto"
             manual.isNotBlank() ->
@@ -474,23 +845,99 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun testHotspot(enable: Boolean) {
-        val label = if (enable) "开启" else "关闭"
-        ServiceStateHolder.addLog("本地测试${label}热点 (${hotspotController.mode.displayName})...")
+    private fun toggleLocalHotspot() {
+        if (isHotspotCommandInFlight || latestHotspotTransitioning) return
+        val targetEnable = !latestHotspotEnabled
+        val label = if (targetEnable) "开启" else "关闭"
+        isHotspotCommandInFlight = true
+        updateLocalHotspotControls(latestHotspotEnabled, transitioning = true)
+        ServiceStateHolder.addLog("本地${label}热点 (${hotspotController.mode.displayName})...")
         lifecycleScope.launch {
-            val result = hotspotController.setHotspotEnabled(enable)
-            if (result.success) {
-                ServiceStateHolder.addLog("本地${label}热点成功")
-                Toast.makeText(this@MainActivity, "热点${label}成功", Toast.LENGTH_SHORT).show()
-                if (enable) {
-                    hotspotController.refreshAutoSsid()
-                    updateSsidInfoText()
+            try {
+                val result = hotspotController.setHotspotEnabled(targetEnable)
+                if (result.success) {
+                    latestHotspotEnabled = targetEnable
+                    ServiceStateHolder.addLog("本地${label}热点成功")
+                    showAnchoredSnackbar("热点${label}成功")
+                    if (targetEnable) {
+                        hotspotController.refreshAutoSsid()
+                        updateSsidInfoText()
+                    }
+                } else {
+                    ServiceStateHolder.addLog("本地${label}热点失败: ${result.error}")
+                    Toast.makeText(this@MainActivity, "失败: ${result.error}", Toast.LENGTH_LONG).show()
                 }
-            } else {
-                ServiceStateHolder.addLog("本地${label}热点失败: ${result.error}")
-                Toast.makeText(this@MainActivity, "失败: ${result.error}", Toast.LENGTH_LONG).show()
+                localMonitor?.refreshSnapshot()
+            } finally {
+                isHotspotCommandInFlight = false
+                updateLocalHotspotControls(latestHotspotEnabled, latestHotspotTransitioning)
             }
-            localMonitor?.refreshSnapshot()
+        }
+    }
+
+    private fun updateLocalHotspotControls(enabled: Boolean, transitioning: Boolean) {
+        val busy = isHotspotCommandInFlight || transitioning
+        val accentBlue = ContextCompat.getColor(this, R.color.accent_blue)
+        val statusGreen = ContextCompat.getColor(this, R.color.status_green)
+
+        val dash = binding.tabDashboard
+        dash.hotspotTileIconBg.setBackgroundResource(
+            if (enabled) R.drawable.bg_circle_green else R.drawable.bg_circle_blue
+        )
+        ImageViewCompat.setImageTintList(
+            dash.ivHotspotTileIcon,
+            ColorStateList.valueOf(if (enabled) statusGreen else accentBlue)
+        )
+        dash.cardHotspotTile.strokeColor = ContextCompat.getColor(
+            this,
+            if (enabled) R.color.hero_card_stroke_connected else R.color.card_stroke
+        )
+        dash.cardHotspotTile.isEnabled = !busy
+
+        val btn = dash.btnToggleHotspotLocal
+        btn.stateListAnimator = null
+        btn.elevation = 0f
+        if (busy) {
+            btn.isEnabled = false
+            btn.text = "正在切换热点..."
+        } else if (enabled) {
+            btn.isEnabled = true
+            btn.text = "关闭便携式热点"
+            btn.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.card_bg))
+            btn.strokeWidth = (1f * resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+            btn.strokeColor = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.md_theme_outline))
+            btn.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+        } else {
+            btn.isEnabled = true
+            btn.text = "开启便携式热点"
+            btn.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.md_theme_secondaryContainer))
+            btn.strokeWidth = 0
+            btn.setTextColor(ContextCompat.getColor(this, R.color.md_theme_onSecondaryContainer))
+        }
+    }
+
+    private fun updateServiceToggleButtonStyle(running: Boolean) {
+        val btn = binding.tabDashboard.btnToggleService
+        btn.stateListAnimator = null
+        btn.elevation = 0f
+        if (!running) {
+            btn.text = "启动 BLE 后台服务"
+            val primary = ContextCompat.getColor(this, R.color.md_theme_primary)
+            val onPrimary = ContextCompat.getColor(this, R.color.md_theme_onPrimary)
+            btn.backgroundTintList = ColorStateList.valueOf(primary)
+            btn.setTextColor(onPrimary)
+            btn.strokeWidth = 0
+            btn.rippleColor = ColorStateList.valueOf(ColorUtils.setAlphaComponent(onPrimary, 36))
+        } else {
+            btn.text = "停止 BLE 后台服务"
+            val surface = ContextCompat.getColor(this, R.color.card_bg)
+            val stopText = ContextCompat.getColor(this, R.color.status_red)
+            val outline = ContextCompat.getColor(this, R.color.md_theme_outlineVariant)
+            btn.backgroundTintList = ColorStateList.valueOf(surface)
+            btn.setTextColor(stopText)
+            btn.strokeWidth = (1f * resources.displayMetrics.density).roundToInt().coerceAtLeast(1)
+            btn.strokeColor = ColorStateList.valueOf(outline)
+            btn.rippleColor = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_red_soft))
         }
     }
 
@@ -514,35 +961,52 @@ class MainActivity : AppCompatActivity() {
             ) { running, adv, count ->
                 Triple(running, adv, count)
             }.collect { (running, adv, count) ->
-                binding.btnToggleService.text = if (running) "停止 BLE 后台服务" else "启动 BLE 后台服务"
+                val dash = binding.tabDashboard
+                updateServiceToggleButtonStyle(running)
                 when {
                     !running -> {
-                        binding.tvBleState.text = "服务未启动 · 点击下方按钮开启广播"
-                        binding.tvBleBadge.text = "已停止"
-                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_red)
-                        binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_red))
-                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_blue)
+                        val neutral = ContextCompat.getColor(this@MainActivity, R.color.status_neutral)
+                        dash.tvBleState.text = "服务未启动 · 点击下方按钮开启广播"
+                        dash.tvBleBadge.text = "已停止"
+                        dash.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_neutral)
+                        dash.tvBleBadge.setTextColor(neutral)
+                        dash.heroIconBg.setBackgroundResource(R.drawable.bg_circle_neutral)
+                        ImageViewCompat.setImageTintList(dash.ivHeroBleIcon, ColorStateList.valueOf(neutral))
+                        dash.cardHeroBle.setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
+                        dash.cardHeroBle.strokeColor = ContextCompat.getColor(this@MainActivity, R.color.card_stroke)
                     }
                     count > 0 -> {
-                        binding.tvBleState.text = "正在协同 · 已连接 $count 台电脑"
-                        binding.tvBleBadge.text = "已连接 ($count)"
-                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_green)
-                        binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_green))
-                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_green)
+                        val green = ContextCompat.getColor(this@MainActivity, R.color.status_green)
+                        dash.tvBleState.text = "正在协同 · 已连接 $count 台电脑"
+                        dash.tvBleBadge.text = "已连接 ($count)"
+                        dash.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_green)
+                        dash.tvBleBadge.setTextColor(green)
+                        dash.heroIconBg.setBackgroundResource(R.drawable.bg_circle_green)
+                        ImageViewCompat.setImageTintList(dash.ivHeroBleIcon, ColorStateList.valueOf(green))
+                        dash.cardHeroBle.setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.hero_card_bg))
+                        dash.cardHeroBle.strokeColor = ContextCompat.getColor(this@MainActivity, R.color.hero_card_stroke_connected)
                     }
                     adv -> {
-                        binding.tvBleState.text = "BLE 广播中 · 等待电脑端连接"
-                        binding.tvBleBadge.text = "广播中"
-                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_blue)
-                        binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.accent_blue))
-                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_blue)
+                        val blue = ContextCompat.getColor(this@MainActivity, R.color.accent_blue)
+                        dash.tvBleState.text = "BLE 广播中 · 等待电脑端连接"
+                        dash.tvBleBadge.text = "广播中"
+                        dash.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_blue)
+                        dash.tvBleBadge.setTextColor(blue)
+                        dash.heroIconBg.setBackgroundResource(R.drawable.bg_circle_blue)
+                        ImageViewCompat.setImageTintList(dash.ivHeroBleIcon, ColorStateList.valueOf(blue))
+                        dash.cardHeroBle.setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.hero_card_bg))
+                        dash.cardHeroBle.strokeColor = ContextCompat.getColor(this@MainActivity, R.color.hero_card_stroke)
                     }
                     else -> {
-                        binding.tvBleState.text = "服务运行中 (广播恢复中)"
-                        binding.tvBleBadge.text = "运行中"
-                        binding.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_amber)
-                        binding.tvBleBadge.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.status_amber))
-                        binding.heroIconBg.setBackgroundResource(R.drawable.bg_circle_amber)
+                        val amber = ContextCompat.getColor(this@MainActivity, R.color.status_amber)
+                        dash.tvBleState.text = "服务运行中 (广播恢复中)"
+                        dash.tvBleBadge.text = "运行中"
+                        dash.tvBleBadge.setBackgroundResource(R.drawable.bg_pill_amber)
+                        dash.tvBleBadge.setTextColor(amber)
+                        dash.heroIconBg.setBackgroundResource(R.drawable.bg_circle_amber)
+                        ImageViewCompat.setImageTintList(dash.ivHeroBleIcon, ColorStateList.valueOf(amber))
+                        dash.cardHeroBle.setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.hero_card_bg))
+                        dash.cardHeroBle.strokeColor = amber
                     }
                 }
             }
@@ -553,41 +1017,100 @@ class MainActivity : AppCompatActivity() {
             combine(ServiceStateHolder.isRunning, ServiceStateHolder.status, monitorFlow) { running, svcSt, locSt ->
                 if (running) svcSt else locSt
             }.collect { st ->
-                binding.tvHotspotState.text = when {
+                val dash = binding.tabDashboard
+                latestHotspotEnabled = st.hotspotEnabled
+                latestHotspotTransitioning = st.isTransitioning
+                updateLocalHotspotControls(st.hotspotEnabled, st.isTransitioning)
+
+                dash.tvHotspotState.text = when {
                     st.isTransitioning -> "切换中..."
                     st.hotspotEnabled -> "已开启"
                     else -> "已关闭"
                 }
-                binding.tvHotspotState.setTextColor(
+                dash.tvHotspotState.setTextColor(
                     ContextCompat.getColor(
                         this@MainActivity,
                         if (st.hotspotEnabled) R.color.status_green else R.color.text_primary
                     )
                 )
-                binding.tvHotspotSsidSub.text =
+                dash.tvHotspotSsidSub.text =
                     if (st.ssid.isNotBlank()) "SSID: ${st.ssid}" else "SSID: 未设置（可在设置页填写）"
-                binding.tvNetTypeValue.text = st.networkType.label
-                binding.tvSignalValue.text = "${st.signalBars} / 4 格"
-                binding.progSignal.progress = st.signalBars.coerceIn(0, 4)
+                dash.tvNetTypeValue.text = st.networkType.label
+                dash.tvSignalValue.text = "${st.signalBars} / 4 格"
+                dash.progSignal.progress = st.signalBars.coerceIn(0, 4)
 
                 if (st.batteryPercent >= 0) {
-                    binding.tvBatteryValue.text = "${st.batteryPercent}%"
-                    binding.progBattery.progress = st.batteryPercent.coerceIn(0, 100)
-                    binding.tvBatteryLabel.text = if (st.isCharging) "手机电量 · 充电中" else "手机电量"
+                    dash.tvBatteryValue.text = "${st.batteryPercent}%"
+                    dash.progBattery.progress = st.batteryPercent.coerceIn(0, 100)
+                    dash.tvBatteryLabel.text = if (st.isCharging) "手机电量 · 充电中" else "手机电量"
                 } else {
-                    binding.tvBatteryValue.text = "--%"
-                    binding.progBattery.progress = 0
-                    binding.tvBatteryLabel.text = "手机电量"
+                    dash.tvBatteryValue.text = "--%"
+                    dash.progBattery.progress = 0
+                    dash.tvBatteryLabel.text = "手机电量"
+                }
+            }
+        }
+
+        lifecycleScope.launch {
+            ServiceStateHolder.transferState.collect { st ->
+                val dash = binding.tabDashboard
+                if (!st.active) {
+                    dash.layoutTransferProgress.visibility = View.GONE
+                    return@collect
+                }
+                dash.layoutTransferProgress.visibility = View.VISIBLE
+                dash.tvTransferTitle.text = st.title
+                dash.tvTransferDetail.text = st.detail
+                val prog = dash.progTransfer
+                if (prog.isIndeterminate != st.indeterminate) {
+                    prog.visibility = View.INVISIBLE
+                    prog.isIndeterminate = st.indeterminate
+                    prog.visibility = View.VISIBLE
+                }
+                if (!st.indeterminate) {
+                    prog.progress = st.progress.coerceIn(0, 100)
                 }
             }
         }
 
         lifecycleScope.launch {
             ServiceStateHolder.logs.collect { lines ->
-                binding.tvLogCount.text = "${lines.size} 条"
-                binding.tvLogs.text = if (lines.isEmpty()) "暂无运行日志" else lines.joinToString("\n")
+                binding.tabSettings.tvSettingsLogCount.text = "${lines.size} 条"
+                if (activeLogsDialog?.isShowing == true) {
+                    renderLogsIntoSheet(lines)
+                }
             }
         }
+    }
+
+    private fun buildColoredLogs(lines: List<String>): CharSequence {
+        val sb = SpannableStringBuilder()
+        val timeColor = Color.parseColor("#7D8FA3")
+        val errColor = Color.parseColor("#F87171")
+        val okColor = Color.parseColor("#34D399")
+        val warnColor = Color.parseColor("#FBBF24")
+
+        lines.forEachIndexed { idx, line ->
+            val start = sb.length
+            sb.append(line)
+            val end = sb.length
+            val bracketEnd = line.indexOf(']')
+            if (line.startsWith('[') && bracketEnd > 0) {
+                sb.setSpan(ForegroundColorSpan(timeColor), start, start + bracketEnd + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            val msgStart = if (bracketEnd > 0) start + bracketEnd + 1 else start
+            val color = when {
+                line.contains("失败") || line.contains("错误") || line.contains("异常") || line.contains("拒绝") || line.contains("无法") -> errColor
+                line.contains("成功") || line.contains("已连接") || line.contains("已授予") || line.contains("已保存") || line.contains("已就绪") -> okColor
+                line.contains("断开") || line.contains("关闭") || line.contains("停止") || line.contains("缺少") || line.contains("未") -> warnColor
+                else -> null
+            }
+            if (color != null && msgStart < end) {
+                sb.setSpan(ForegroundColorSpan(color), msgStart, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            if (idx < lines.lastIndex) sb.append('\n')
+        }
+        return sb
     }
 
     private fun requiredPermissions(): List<String> {
@@ -638,9 +1161,11 @@ class MainActivity : AppCompatActivity() {
     private fun updateAuthAndModeUi() {
         val missingPerms = missingPermissions()
         val hasMissingPerms = missingPerms.isNotEmpty()
-        binding.layoutPermWarning.visibility = if (hasMissingPerms) View.VISIBLE else View.GONE
+        val dash = binding.tabDashboard
+        val settingsUi = binding.tabSettings
+        dash.layoutPermWarning.visibility = if (hasMissingPerms) View.VISIBLE else View.GONE
         if (hasMissingPerms) {
-            binding.tvPermWarning.text = "缺少 ${missingPerms.size} 项运行时权限（蓝牙 / 电话状态）"
+            dash.tvPermWarning.text = "缺少 ${missingPerms.size} 项运行时权限（蓝牙 / 电话状态）"
         }
 
         val shizukuRunning = hotspotController.isShizukuAvailable()
@@ -669,22 +1194,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         val color = ContextCompat.getColor(this, statusColorRes)
-        binding.tvActiveModeStatus.text = statusText
-        binding.tvActiveModeStatus.setTextColor(color)
-        binding.tvActiveModeStatus.setBackgroundResource(pillBgRes)
+        dash.tvActiveModeStatus.text = statusText
+        dash.tvActiveModeStatus.setTextColor(color)
+        dash.tvActiveModeStatus.setBackgroundResource(pillBgRes)
 
-        binding.tvSettingsModeStatus.text = statusText
-        binding.tvSettingsModeStatus.setTextColor(color)
-        binding.tvSettingsModeStatus.setBackgroundResource(pillBgRes)
+        settingsUi.tvSettingsModeStatus.text = statusText
+        settingsUi.tvSettingsModeStatus.setTextColor(color)
+        settingsUi.tvSettingsModeStatus.setBackgroundResource(pillBgRes)
 
         val hasPrivWarning = privWarnText != null
-        binding.layoutPrivWarning.visibility = if (hasPrivWarning) View.VISIBLE else View.GONE
+        dash.layoutPrivWarning.visibility = if (hasPrivWarning) View.VISIBLE else View.GONE
         if (hasPrivWarning) {
-            binding.tvPrivWarning.text = privWarnText
-            binding.btnRequestShizuku.visibility = if (showShizukuBtn) View.VISIBLE else View.GONE
+            dash.tvPrivWarning.text = privWarnText
+            dash.btnRequestShizuku.visibility = if (showShizukuBtn) View.VISIBLE else View.GONE
         }
 
-        binding.cardAuthWarning.visibility =
+        dash.cardAuthWarning.visibility =
             if (hasMissingPerms || hasPrivWarning) View.VISIBLE else View.GONE
     }
 

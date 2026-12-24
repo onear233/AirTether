@@ -188,10 +188,11 @@ public sealed class FileTransferService : IDisposable
         _transferCts = cts;
         var ct = cts.Token;
 
-        // If phone hotspot is off and PC has no Wi-Fi IP, or auto-connect is enabled and hotspot is off:
-        // Prefer existing Wi-Fi LAN IP if available; otherwise auto-open hotspot & connect PC!
+        // Prefer existing Wi-Fi LAN IP if available; otherwise auto-open hotspot & connect PC (unless phone is in Basic Mode)
         var (localIp, hasWifiIp) = FindPreferredLocalIp();
-        if ((!hasWifiIp || string.IsNullOrWhiteSpace(localIp)) && !_client.CurrentStatus.HotspotEnabled)
+        if ((!hasWifiIp || string.IsNullOrWhiteSpace(localIp)) &&
+            !_client.CurrentStatus.HotspotEnabled &&
+            !_client.CurrentStatus.IsBasicMode)
         {
             StatusChanged?.Invoke("无网快传：正在开启手机热点并连接...");
             ProgressChanged?.Invoke(new FileTransferProgress(true, $"准备发送: {fileName}", "1/2 正在开启手机热点并连接...", 0, true));

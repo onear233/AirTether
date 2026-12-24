@@ -758,7 +758,8 @@ public partial class FlyoutWindow : FluentWindow
             : _settings.FallbackHotspotSsid;
 
         // Hotspot Tile & Quick Actions
-        BtnHotspotTile.IsEnabled = connected;
+        bool hotspotControllable = connected && !st.IsBasicMode;
+        BtnHotspotTile.IsEnabled = hotspotControllable;
         BtnSendClipboard.IsEnabled = connected;
         BtnSendFile.IsEnabled = connected;
         BtnFindPhone.IsEnabled = connected;
@@ -774,6 +775,13 @@ public partial class FlyoutWindow : FluentWindow
             SetProgressRingActive(ProgressHotspot, false);
             TbHotspotSubtitle.Text = "连接手机后可远程开关热点";
             TbHotspotStatePill.Text = "未连接";
+        }
+        else if (st.IsBasicMode)
+        {
+            ApplyHotspotTileStyle(cardBgBrush, cardStrokeBrush, subtleSecondaryBrush, primaryTextBrush, secondaryTextBrush, subtleSecondaryBrush, secondaryTextBrush);
+            SetProgressRingActive(ProgressHotspot, false);
+            TbHotspotSubtitle.Text = "手机端运行于基础模式下";
+            TbHotspotStatePill.Text = "基础模式";
         }
         else if (st.IsTransitioning)
         {
@@ -902,10 +910,10 @@ public partial class FlyoutWindow : FluentWindow
 
     private async void BtnHotspotTile_Click(object sender, RoutedEventArgs e)
     {
-        if (_client.ConnectionState != BleConnectionState.Connected) return;
+        if (_client.ConnectionState != BleConnectionState.Connected || _client.CurrentStatus.IsBasicMode) return;
         BtnHotspotTile.IsEnabled = false;
         await _toggleHotspotAsync();
-        BtnHotspotTile.IsEnabled = _client.ConnectionState == BleConnectionState.Connected;
+        BtnHotspotTile.IsEnabled = _client.ConnectionState == BleConnectionState.Connected && !_client.CurrentStatus.IsBasicMode;
     }
 
     private async void BtnSendClipboard_Click(object sender, RoutedEventArgs e)

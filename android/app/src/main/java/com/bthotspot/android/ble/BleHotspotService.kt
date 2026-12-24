@@ -24,6 +24,7 @@ import android.bluetooth.le.BluetoothLeAdvertiser
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -33,10 +34,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
+import android.service.quicksettings.TileService
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.bthotspot.android.MainActivity
+import com.bthotspot.android.QuickActionActivity
 import com.bthotspot.android.R
+import com.bthotspot.android.tile.AirTetherQuickTileService
 import com.bthotspot.android.find.FindPhoneManager
 import com.bthotspot.android.hotspot.HotspotController
 import com.bthotspot.android.monitor.PhoneStateMonitor
@@ -100,6 +104,10 @@ class BleHotspotService : Service() {
 
         fun syncPeerCapabilities() {
             activeInstance?.sendPeerCapabilitiesToPc()
+        }
+
+        fun refreshStatusNow() {
+            activeInstance?.triggerImmediateStatusRefresh()
         }
     }
 
@@ -203,6 +211,7 @@ class BleHotspotService : Service() {
 
         startForegroundWithNotification("正在初始化 BLE 服务...")
         ServiceStateHolder.setRunning(true)
+        requestQuickTileRefresh()
 
         if (!hasBlePermissions()) {
             ServiceStateHolder.addLog("缺少蓝牙权限，无法启动 BLE 服务")
@@ -245,6 +254,7 @@ class BleHotspotService : Service() {
         ServiceStateHolder.setRunning(false)
         ServiceStateHolder.setAdvertising(false)
         ServiceStateHolder.setConnectedCount(0)
+        requestQuickTileRefresh()
         ServiceStateHolder.addLog("BLE 后台服务已停止")
         serviceScope.cancel()
     }
@@ -312,6 +322,28 @@ class BleHotspotService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val clipIntent = Intent(this, QuickActionActivity::class.java).apply {
+            action = QuickActionActivity.ACTION_SEND_CLIPBOARD
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val clipPendingIntent = PendingIntent.getActivity(
+            this,
+            2,
+            clipIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val fileIntent = Intent(this, QuickActionActivity::class.java).apply {
+            action = QuickActionActivity.ACTION_SEND_FILE
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        val filePendingIntent = PendingIntent.getActivity(
+            this,
+            3,
+            fileIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val stopIntent = Intent(this, BleHotspotService::class.java).apply {
             action = ACTION_STOP
         }
@@ -328,8 +360,28 @@ class BleHotspotService : Service() {
             .setContentText(contentText)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
+            .addAction(0, "发剪贴板", clipPendingIntent)
+            .addAction(0, "发文件", filePendingIntent)
             .addAction(0, "停止服务", stopPendingIntent)
             .build()
+    }
+
+    private fun requestQuickTileRefresh() {
+        runCatching {
+            TileService.requestListeningState(
+                this,
+                ComponentName(this, AirTetherQuickTileService::class.java)
+            )
+        }
+    }
+
+    private fun triggerImmediateStatusRefresh() {
+        serviceScope.launch {
+            hotspotController.isRootAvailable()
+            phoneStateMonitor.refreshSnapshot()
+            notifyAllSubscribed(phoneStateMonitor.status.value)
+            sendPeerCapabilitiesToPc()
+        }
     }
 
     private fun updateNotification(contentText: String) {
@@ -350,6 +402,7 @@ class BleHotspotService : Service() {
 
     private fun observeStateUpdates() {
         serviceScope.launch {
+            hotspotController.isRootAvailable()
             hotspotController.refreshAutoSsid()
             phoneStateMonitor.refreshSnapshot()
         }
@@ -653,6 +706,7 @@ class BleHotspotService : Service() {
                 ServiceStateHolder.setConnectedCount(connectedDevices.size)
                 ServiceStateHolder.addLog("电脑已连接: $name ($addr)")
                 refreshNotificationText()
+                requestQuickTileRefresh()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedDevices.remove(addr)
                 subscribedDevices.remove(addr)
@@ -663,6 +717,7 @@ class BleHotspotService : Service() {
                 ServiceStateHolder.setConnectedCount(connectedDevices.size)
                 ServiceStateHolder.addLog("电脑已断开: $name ($addr, status=$status)，快速恢复广播")
                 refreshNotificationText()
+                requestQuickTileRefresh()
                 scheduleRestartAdvertising()
             }
         }
@@ -843,6 +898,12 @@ class BleHotspotService : Service() {
                 BleProtocol.Command.HOTSPOT_ON,
                 BleProtocol.Command.HOTSPOT_OFF,
                 BleProtocol.Command.HOTSPOT_TOGGLE -> {
+                    if (!hotspotController.isHotspotControlAvailable()) {
+                        ServiceStateHolder.addLog("当前处于基础模式（Shizuku/Root 未就绪），已忽略远程热点指令")
+                        phoneStateMonitor.refreshSnapshot()
+                        notifyAllSubscribed(phoneStateMonitor.status.value)
+                        return@launch
+                    }
                     val currentOn = phoneStateMonitor.status.value.hotspotEnabled
                     val targetOn = when (cmd) {
                         BleProtocol.Command.HOTSPOT_ON -> true
@@ -889,11 +950,15 @@ class BleHotspotService : Service() {
 
     fun sendPeerCapabilitiesToPc() {
         if (subscribedEventDevices.isEmpty()) return
+        val hasNotifAccess = NotificationMirrorPrefs.hasNotificationAccess(this@BleHotspotService)
+        val hasHotspotCtrl = hotspotController.isHotspotControlAvailable()
         val json = JSONObject().apply {
             put("t", "peer_caps")
-            put("notifMirror", NotificationMirrorPrefs.isEnabled(this@BleHotspotService))
-            put("notifAccess", NotificationMirrorPrefs.hasNotificationAccess(this@BleHotspotService))
-            put("otpSync", NotificationMirrorPrefs.isOtpSyncEnabled(this@BleHotspotService))
+            put("notifMirror", hasNotifAccess && NotificationMirrorPrefs.isEnabled(this@BleHotspotService))
+            put("notifAccess", hasNotifAccess)
+            put("otpSync", hasNotifAccess && NotificationMirrorPrefs.isOtpSyncEnabled(this@BleHotspotService))
+            put("hotspotControl", hasHotspotCtrl)
+            put("basicMode", !hasHotspotCtrl)
         }.toString()
         sendEventJsonToPc(json)
     }

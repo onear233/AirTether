@@ -331,7 +331,8 @@ class PhoneStateMonitor(
             networkType = effectiveType,
             batteryPercent = lastBattery,
             ssid = lastSsid,
-            isCharging = lastIsCharging
+            isCharging = lastIsCharging,
+            isBasicMode = !hotspotController.isHotspotControlAvailable()
         )
     }
 }

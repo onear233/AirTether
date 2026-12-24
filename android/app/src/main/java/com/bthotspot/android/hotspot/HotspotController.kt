@@ -44,6 +44,8 @@ class HotspotController(private val context: Context) {
     private var shizukuService: IHotspotUserService? = null
     @Volatile
     private var pendingServiceDeferred: CompletableDeferred<IHotspotUserService?>? = null
+    @Volatile
+    private var cachedRootAvailable: Boolean? = null
 
     private val userServiceArgs by lazy {
         Shizuku.UserServiceArgs(
@@ -101,21 +103,32 @@ class HotspotController(private val context: Context) {
         }
     }
 
+    fun isHotspotControlAvailable(): Boolean {
+        return when (mode) {
+            HotspotMode.SHIZUKU -> isShizukuGranted()
+            HotspotMode.ROOT -> cachedRootAvailable == true
+            HotspotMode.AUTO -> isShizukuGranted() || cachedRootAvailable == true
+        }
+    }
+
     suspend fun isRootAvailable(): Boolean = withContext(Dispatchers.IO) {
-        try {
+        val available = try {
             val process = ProcessBuilder("su", "-c", "id")
                 .redirectErrorStream(true)
                 .start()
             val finished = process.waitFor(3, TimeUnit.SECONDS)
             if (!finished) {
                 process.destroyForcibly()
-                return@withContext false
+                false
+            } else {
+                val output = process.inputStream.bufferedReader().readText()
+                process.exitValue() == 0 && output.contains("uid=0")
             }
-            val output = process.inputStream.bufferedReader().readText()
-            process.exitValue() == 0 && output.contains("uid=0")
         } catch (_: Throwable) {
             false
         }
+        cachedRootAvailable = available
+        available
     }
 
     /**

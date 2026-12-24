@@ -24,7 +24,7 @@
             app:layout_constraintTop_toTopOf="parent"
             app:layout_constraintWidth_max="640dp">
 
-            <!-- Conditional Authorization Warning Card (ONLY shown when permissions or privilege are missing) -->
+            <!-- Conditional Authorization Warning Card (ONLY shown when core runtime perms or battery optimization are missing) -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardAuthWarning"
                 android:layout_width="match_parent"
@@ -46,7 +46,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="需要完成环境授权"
+                        android:text="存在未完成授权的权限"
                         android:textColor="@color/status_amber"
                         android:textSize="15sp"
                         android:textStyle="bold" />
@@ -83,7 +83,7 @@
                     </LinearLayout>
 
                     <LinearLayout
-                        android:id="@+id/layoutPrivWarning"
+                        android:id="@+id/layoutBatteryWarning"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:layout_marginTop="10dp"
@@ -92,23 +92,23 @@
                         android:visibility="gone">
 
                         <TextView
-                            android:id="@+id/tvPrivWarning"
+                            android:id="@+id/tvBatteryWarning"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
-                            android:text="尚未授予热点控制权限 (Shizuku / Root)"
+                            android:text="电池优化尚未设为无限制，后台可能断连"
                             android:textColor="@color/text_primary"
                             android:textSize="13sp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnRequestShizuku"
+                            android:id="@+id/btnFixBatteryOpt"
                             style="@style/Widget.Material3.Button.TonalButton"
                             android:layout_width="wrap_content"
                             android:layout_height="48dp"
                             android:layout_marginStart="8dp"
                             android:insetTop="6dp"
                             android:insetBottom="6dp"
-                            android:text="授权 Shizuku"
+                            android:text="去设置"
                             android:textSize="12sp"
                             app:cornerRadius="999dp" />
                     </LinearLayout>
@@ -228,15 +228,13 @@
                 android:baselineAligned="false"
                 android:orientation="horizontal">
 
-                <!-- Tile 1: Hotspot (Interactive Toggle Tile) -->
+                <!-- Tile 1: Hotspot Telemetry -->
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/cardHotspotTile"
                     android:layout_width="0dp"
                     android:layout_height="match_parent"
                     android:layout_marginEnd="5dp"
                     android:layout_weight="1"
-                    android:clickable="true"
-                    android:focusable="true"
                     app:cardBackgroundColor="@color/card_bg"
                     app:cardCornerRadius="18dp"
                     app:cardElevation="0dp"
@@ -526,70 +524,10 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
                 android:layout_marginBottom="10dp"
-                android:text="快捷控制与跨端接力"
+                android:text="跨端接力与文件快传"
                 android:textColor="@color/text_secondary"
                 android:textSize="12.5sp"
                 android:textStyle="bold" />
-
-            <!-- Quick Local Hotspot Toggle Card -->
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="12dp"
-                app:cardBackgroundColor="@color/card_bg"
-                app:cardCornerRadius="18dp"
-                app:cardElevation="0dp"
-                app:strokeColor="@color/card_stroke"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="16dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <TextView
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="热点本地控制"
-                            android:textColor="@color/text_primary"
-                            android:textSize="15sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/tvActiveModeStatus"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:background="@drawable/bg_pill_amber"
-                            android:paddingStart="10dp"
-                            android:paddingTop="3dp"
-                            android:paddingEnd="10dp"
-                            android:paddingBottom="3dp"
-                            android:text="检测中..."
-                            android:textColor="@color/status_amber"
-                            android:textSize="11.5sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btnToggleHotspotLocal"
-                        style="@style/Widget.Material3.Button.TonalButton"
-                        android:layout_width="match_parent"
-                        android:layout_height="48dp"
-                        android:layout_marginTop="14dp"
-                        android:insetTop="0dp"
-                        android:insetBottom="0dp"
-                        android:text="开启便携式热点"
-                        app:cornerRadius="12dp" />
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
 
             <!-- Cross-device Handoff & Fast File Transfer Card -->
             <com.google.android.material.card.MaterialCardView

@@ -15,6 +15,7 @@
     <string name="nav_settings">设置</string>
 
     <string name="share_to_pc_label">使用 AirTether 发送到电脑</string>
+    <string name="qs_tile_label">AirTether 互传</string>
     <string name="about_github_url">https://github.com/onear233/AirTether</string>
 
     <string name="action_copy_logs">复制</string>

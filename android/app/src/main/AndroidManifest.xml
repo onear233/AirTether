@@ -67,11 +67,33 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".QuickActionActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:taskAffinity=""
+            android:theme="@style/Theme.AirTether.Transparent" />
+
         <service
             android:name=".ble.BleHotspotService"
             android:enabled="true"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <service
+            android:name=".tile.AirTetherQuickTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_stat_airtether"
+            android:label="@string/qs_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="false" />
+        </service>
 
         <service
             android:name=".notification.AirTetherNotificationListener"

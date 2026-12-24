@@ -73,7 +73,7 @@ class FileTransferManager(
         var needHotspot = false
         var localIp = findPreferredLocalIp(preferHotspot = hsOn)
 
-        if (!hsOn && localIp == null) {
+        if (!hsOn && localIp == null && hotspotController.isHotspotControlAvailable()) {
             ServiceStateHolder.addLog("无网快传：自动开启手机热点...")
             ServiceStateHolder.setTransferState(
                 TransferUiState(active = true, title = "准备发送: $fileName", detail = "1/2 正在开启热点...", indeterminate = true)

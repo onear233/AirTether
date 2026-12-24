@@ -51,7 +51,8 @@ public sealed record HotspotStatus(
     NetworkType NetworkType = NetworkType.None,
     int BatteryPercent = -1,
     string Ssid = "",
-    bool IsCharging = false)
+    bool IsCharging = false,
+    bool IsBasicMode = false)
 {
     public string NetworkLabel => NetworkType switch
     {
@@ -90,6 +91,7 @@ public static class BleProtocol
         byte flags = data[1];
         byte hsState = (byte)(flags & 0x03);
         bool isCharging = (flags & 0x04) != 0;
+        bool isBasicMode = (flags & 0x08) != 0;
         bool enabled = hsState == 1 || hsState == 2;
         bool transitioning = hsState == 2;
         int bars = Math.Clamp((int)data[2], 0, 4);
@@ -105,7 +107,7 @@ public static class BleProtocol
             ssid = Encoding.UTF8.GetString(data, 6, ssidLen);
         }
 
-        return new HotspotStatus(enabled, transitioning, bars, netType, battery, ssid, isCharging);
+        return new HotspotStatus(enabled, transitioning, bars, netType, battery, ssid, isCharging, isBasicMode);
     }
 
     public static CallInfo? DecodeCallInfo(byte[]? data)
@@ -247,6 +249,7 @@ public sealed class BleFrameCodec
 public sealed class DiscoveredBleDevice
 {
     public ulong Address { get; init; }
+    public Windows.Devices.Bluetooth.BluetoothAddressType AddressType { get; set; } = Windows.Devices.Bluetooth.BluetoothAddressType.Unspecified;
     public string FormattedAddress { get; init; } = "";
     public string Name { get; set; } = "未知设备";
     public short Rssi { get; set; }

@@ -542,9 +542,15 @@ public sealed class BleHotspotClient : IDisposable
             return new DiscoveredBleDevice
             {
                 Address = addr,
+                AddressType = args.BluetoothAddressType,
                 FormattedAddress = FormatMacAddress(addr)
             };
         });
+
+        if (args.BluetoothAddressType != BluetoothAddressType.Unspecified)
+        {
+            entry.AddressType = args.BluetoothAddressType;
+        }
 
         bool wasTarget = entry.HasTargetService;
         short previousRssi = entry.Rssi;
@@ -759,7 +765,27 @@ public sealed class BleHotspotClient : IDisposable
             // Stop active scanning during connection handshake to avoid 2.4GHz radio contention
             StopScan();
 
-            var dev = await BluetoothLEDevice.FromBluetoothAddressAsync(address)
+            BluetoothAddressType? knownAddrType = _seenDevices.TryGetValue(address, out var knownDev) &&
+                knownDev.AddressType != BluetoothAddressType.Unspecified
+                ? knownDev.AddressType
+                : null;
+
+            BluetoothLEDevice? dev = null;
+            if (knownAddrType.HasValue)
+            {
+                try
+                {
+                    dev = await BluetoothLEDevice.FromBluetoothAddressAsync(address, knownAddrType.Value)
+                        .AsTask()
+                        .WaitAsync(TimeSpan.FromSeconds(8))
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    Log($"FromBluetoothAddressAsync({knownAddrType.Value}) 失败，回退默认模式: {ex.Message}");
+                }
+            }
+            dev ??= await BluetoothLEDevice.FromBluetoothAddressAsync(address)
                 .AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(8))
                 .ConfigureAwait(false);
@@ -796,12 +822,33 @@ public sealed class BleHotspotClient : IDisposable
                 }
             }
 
-            var servicesResult = await dev.GetGattServicesForUuidAsync(
-                    BleProtocol.ServiceUuid,
-                    BluetoothCacheMode.Uncached)
-                .AsTask()
-                .WaitAsync(TimeSpan.FromSeconds(9))
-                .ConfigureAwait(false);
+            GattDeviceServicesResult? servicesResult = null;
+            try
+            {
+                servicesResult = await dev.GetGattServicesForUuidAsync(
+                        BleProtocol.ServiceUuid,
+                        BluetoothCacheMode.Uncached)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(9))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"Uncached GATT 服务发现异常 (0x{ex.HResult:X8}): {ex.Message}，尝试回退 Cached 模式");
+            }
+
+            if (servicesResult is null ||
+                servicesResult.Status != GattCommunicationStatus.Success ||
+                servicesResult.Services.Count == 0)
+            {
+                Log($"Uncached GATT 服务未就绪 ({servicesResult?.Status.ToString() ?? "Exception"})，尝试 Cached 服务发现");
+                servicesResult = await dev.GetGattServicesForUuidAsync(
+                        BleProtocol.ServiceUuid,
+                        BluetoothCacheMode.Cached)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(6))
+                    .ConfigureAwait(false);
+            }
 
             if (servicesResult.Status != GattCommunicationStatus.Success || servicesResult.Services.Count == 0)
             {
@@ -810,11 +857,48 @@ public sealed class BleHotspotClient : IDisposable
 
             _service = servicesResult.Services[0];
 
-            // Single-sweep characteristic discovery (1 ATT round-trip instead of 4 separate uncached sweeps)
-            var allCharsResult = await _service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached)
-                .AsTask()
-                .WaitAsync(TimeSpan.FromSeconds(8))
-                .ConfigureAwait(false);
+            try
+            {
+                var openStatus = await _service.OpenAsync(GattSharingMode.SharedReadAndWrite)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(4))
+                    .ConfigureAwait(false);
+                if (openStatus != GattOpenStatus.Success && openStatus != GattOpenStatus.AlreadyOpened)
+                {
+                    Log($"GATT 服务共享打开状态: {openStatus}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"GATT 服务 OpenAsync 提示: {ex.Message}");
+            }
+
+            // Single-sweep characteristic discovery with Cached fallback:
+            // On Windows 11 with Intel BT + paired Android/Huawei phones, Uncached characteristic discovery
+            // frequently throws COMException (0x80070016) or returns AccessDenied while Cached succeeds.
+            GattCharacteristicsResult? allCharsResult = null;
+            try
+            {
+                allCharsResult = await _service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(8))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"Uncached 特征值发现异常 (0x{ex.HResult:X8}): {ex.Message}，回退 Cached 模式");
+            }
+
+            if (allCharsResult is null ||
+                allCharsResult.Status != GattCommunicationStatus.Success ||
+                allCharsResult.Characteristics.Count == 0)
+            {
+                Log($"Uncached 特征值列表未成功 ({allCharsResult?.Status.ToString() ?? "Exception"})，回退 Cached 特征值发现");
+                allCharsResult = await _service.GetCharacteristicsAsync(BluetoothCacheMode.Cached)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(6))
+                    .ConfigureAwait(false);
+            }
 
             if (allCharsResult.Status != GattCommunicationStatus.Success || allCharsResult.Characteristics.Count == 0)
             {
@@ -835,6 +919,11 @@ public sealed class BleHotspotClient : IDisposable
                 throw new InvalidOperationException("核心 GATT 特征值不完整");
             }
 
+            if (_eventUpChar is null || _eventDownChar is null)
+            {
+                Log($"提示：仅发现 {allCharsResult.Characteristics.Count} 个特征值（缺少互联事件通道），如已升级手机端可取消蓝牙配对后重连以刷新 Windows GATT 缓存");
+            }
+
             _statusChar.ValueChanged += OnStatusCharacteristicValueChanged;
             var cccdStatus = await _statusChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                     GattClientCharacteristicConfigurationDescriptorValue.Notify)
@@ -850,6 +939,14 @@ public sealed class BleHotspotClient : IDisposable
                 .AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(5))
                 .ConfigureAwait(false);
+            if (readResult.Status != GattCommunicationStatus.Success)
+            {
+                await Task.Delay(300).ConfigureAwait(false);
+                readResult = await _statusChar.ReadValueAsync(BluetoothCacheMode.Uncached)
+                    .AsTask()
+                    .WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+            }
             if (readResult.Status == GattCommunicationStatus.Success)
             {
                 _lastStatusActivityUtc = DateTime.UtcNow;
@@ -909,7 +1006,7 @@ public sealed class BleHotspotClient : IDisposable
             {
                 LastError = ex.Message;
             }
-            Log($"连接失败: {ex.Message}");
+            Log($"连接失败 ({ex.GetType().Name} 0x{ex.HResult:X8}): {ex.Message}");
             await DisconnectInternalAsync(skipRemoteUnsubscribe: true).ConfigureAwait(false);
             if (_settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
             {

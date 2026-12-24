@@ -70,8 +70,12 @@ class MainActivity : AppCompatActivity() {
     private var latestHotspotEnabled = false
     private var latestHotspotTransitioning = false
     private var isLoadingWhitelist = false
+    private var isUpdatingNotifSwitches = false
     private var currentTabId = R.id.nav_home
-    private var activeLogsDialog: BottomSheetDialog? = null
+    private var activeDiagDialog: BottomSheetDialog? = null
+    private var activeDiagModeStatusView: TextView? = null
+    private var activeDiagHotspotDescView: TextView? = null
+    private var activeDiagHotspotBtn: com.google.android.material.button.MaterialButton? = null
     private var activeLogsCountView: TextView? = null
     private var activeLogsTextView: TextView? = null
     private var activeLogsScrollView: android.widget.ScrollView? = null
@@ -101,6 +105,8 @@ class MainActivity : AppCompatActivity() {
         val granted = grantResult == PackageManager.PERMISSION_GRANTED
         ServiceStateHolder.addLog(if (granted) "Shizuku 权限已授予" else "Shizuku 权限被拒绝")
         updateAuthAndModeUi()
+        localMonitor?.refreshSnapshot()
+        BleHotspotService.refreshStatusNow()
         if (granted) {
             triggerAutoSsidRefresh(silent = true)
         }
@@ -108,6 +114,14 @@ class MainActivity : AppCompatActivity() {
 
     private val shizukuBinderListener = Shizuku.OnBinderReceivedListener {
         updateAuthAndModeUi()
+        localMonitor?.refreshSnapshot()
+        BleHotspotService.refreshStatusNow()
+    }
+
+    private val shizukuBinderDeadListener = Shizuku.OnBinderDeadListener {
+        updateAuthAndModeUi()
+        localMonitor?.refreshSnapshot()
+        BleHotspotService.refreshStatusNow()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -127,6 +141,7 @@ class MainActivity : AppCompatActivity() {
 
         Shizuku.addRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.addBinderReceivedListenerSticky(shizukuBinderListener)
+        Shizuku.addBinderDeadListener(shizukuBinderDeadListener)
 
         setupUi()
         onBackPressedDispatcher.addCallback(this, backToHomeCallback)
@@ -155,8 +170,9 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateNotifMirrorUi()
-        updateBatteryOptButtonText()
-        BleHotspotService.syncPeerCapabilities()
+        updateAuthAndModeUi()
+        localMonitor?.refreshSnapshot()
+        BleHotspotService.refreshStatusNow()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -208,6 +224,7 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
         Shizuku.removeRequestPermissionResultListener(shizukuPermissionListener)
         Shizuku.removeBinderReceivedListener(shizukuBinderListener)
+        Shizuku.removeBinderDeadListener(shizukuBinderDeadListener)
         localMonitor?.stop()
         // Never kill shared Shizuku daemon when Activity closes while BleHotspotService is running
         hotspotController.unbind(killDaemon = !ServiceStateHolder.isRunning.value)
@@ -295,6 +312,8 @@ class MainActivity : AppCompatActivity() {
                 hotspotController.mode = mode
                 ServiceStateHolder.addLog("控制模式切换为: ${mode.displayName}")
                 updateAuthAndModeUi()
+                localMonitor?.refreshSnapshot()
+                BleHotspotService.refreshStatusNow()
             }
         }
 
@@ -302,14 +321,14 @@ class MainActivity : AppCompatActivity() {
             requestRuntimePermissions()
         }
 
-        dash.btnRequestShizuku.setOnClickListener {
-            requestOrCheckShizuku()
+        dash.btnFixBatteryOpt.setOnClickListener {
+            openBatteryOptimizationSettings()
         }
 
         settingsUi.btnSettingsCheckPerms.setOnClickListener {
             val missing = missingPermissions()
             if (missing.isEmpty()) {
-                showAnchoredSnackbar("所有运行时权限均已授予")
+                showAnchoredSnackbar("所有核心运行权限均已授予")
             } else {
                 requestRuntimePermissions()
             }
@@ -323,7 +342,6 @@ class MainActivity : AppCompatActivity() {
         settingsUi.btnBatteryOptimization.setOnClickListener {
             openBatteryOptimizationSettings()
         }
-        updateBatteryOptButtonText()
 
         dash.btnToggleService.setOnClickListener {
             if (ServiceStateHolder.isRunning.value) {
@@ -344,8 +362,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        dash.cardHotspotTile.setOnClickListener { toggleLocalHotspot() }
-        dash.btnToggleHotspotLocal.setOnClickListener { toggleLocalHotspot() }
         updateLocalHotspotControls(enabled = false, transitioning = false)
 
         dash.btnSendClipToPc.setOnClickListener {
@@ -373,21 +389,40 @@ class MainActivity : AppCompatActivity() {
             filePickerLauncher.launch(arrayOf("*/*"))
         }
 
-        settingsUi.swNotifMirror.isChecked = NotificationMirrorPrefs.isEnabled(this)
         settingsUi.swNotifMirror.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingNotifSwitches) return@setOnCheckedChangeListener
+            if (isChecked && !NotificationMirrorPrefs.hasNotificationAccess(this)) {
+                isUpdatingNotifSwitches = true
+                settingsUi.swNotifMirror.isChecked = false
+                isUpdatingNotifSwitches = false
+                NotificationMirrorPrefs.setEnabled(this, false)
+                showAnchoredSnackbar("未授予通知使用权，无法开启通知镜像，正在前往系统授权")
+                runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                updateNotifMirrorUi()
+                return@setOnCheckedChangeListener
+            }
             NotificationMirrorPrefs.setEnabled(this, isChecked)
             updateNotifMirrorUi()
             BleHotspotService.syncPeerCapabilities()
         }
-        settingsUi.swOtpSync.isChecked = NotificationMirrorPrefs.isOtpSyncEnabled(this)
+
         settingsUi.swOtpSync.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingNotifSwitches) return@setOnCheckedChangeListener
+            if (isChecked && !NotificationMirrorPrefs.hasNotificationAccess(this)) {
+                isUpdatingNotifSwitches = true
+                settingsUi.swOtpSync.isChecked = false
+                isUpdatingNotifSwitches = false
+                NotificationMirrorPrefs.setOtpSyncEnabled(this, false)
+                showAnchoredSnackbar("未授予通知使用权，无法开启验证码秒传，正在前往系统授权")
+                runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+                updateNotifMirrorUi()
+                return@setOnCheckedChangeListener
+            }
             NotificationMirrorPrefs.setOtpSyncEnabled(this, isChecked)
             updateNotifMirrorUi()
             BleHotspotService.syncPeerCapabilities()
         }
-        settingsUi.btnGrantNotifAccess.setOnClickListener {
-            runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
-        }
+
         settingsUi.btnEditNotifWhitelist.setOnClickListener {
             showWhitelistPickerDialog()
         }
@@ -411,13 +446,18 @@ class MainActivity : AppCompatActivity() {
 
         settingsUi.tvSettingsAboutVersion.text = "v${getAppVersionName()}"
 
-        settingsUi.rowSettingsLogs.setOnClickListener {
-            showLogsBottomSheet()
+        settingsUi.rowSettingsDiagnostics.setOnClickListener {
+            showDiagnosticsBottomSheet()
         }
 
         settingsUi.rowSettingsAbout.setOnClickListener {
             showAboutBottomSheet()
         }
+    }
+
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        val pm = getSystemService(PowerManager::class.java)
+        return pm != null && pm.isIgnoringBatteryOptimizations(packageName)
     }
 
     private fun getAppVersionName(): String {
@@ -432,19 +472,22 @@ class MainActivity : AppCompatActivity() {
         }.getOrDefault("1.1.0")
     }
 
-    private fun showLogsBottomSheet() {
-        activeLogsDialog?.dismiss()
+    private fun showDiagnosticsBottomSheet() {
+        activeDiagDialog?.dismiss()
         val sheetDialog = BottomSheetDialog(this)
-        val sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_logs_sheet, null)
+        val sheetView = LayoutInflater.from(this).inflate(R.layout.dialog_diagnostics_sheet, null)
         sheetDialog.setContentView(sheetView)
 
         val density = resources.displayMetrics.density
         val logsContainer = sheetView.findViewById<View>(R.id.sheetLogsContainer)
         logsContainer.layoutParams = logsContainer.layoutParams.apply {
-            height = (resources.displayMetrics.heightPixels * 0.54f).roundToInt()
-                .coerceIn((280 * density).roundToInt(), (520 * density).roundToInt())
+            height = (resources.displayMetrics.heightPixels * 0.42f).roundToInt()
+                .coerceIn((220 * density).roundToInt(), (420 * density).roundToInt())
         }
 
+        val tvDiagMode = sheetView.findViewById<TextView>(R.id.tvDiagModeStatus)
+        val tvDiagDesc = sheetView.findViewById<TextView>(R.id.tvDiagHotspotDesc)
+        val btnDiagHotspot = sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnDiagToggleHotspotLocal)
         val tvCount = sheetView.findViewById<TextView>(R.id.tvSheetLogCount)
         val tvLogs = sheetView.findViewById<TextView>(R.id.tvSheetLogs)
         val scrollLogs = sheetView.findViewById<android.widget.ScrollView>(R.id.scrollSheetLogs)
@@ -453,11 +496,20 @@ class MainActivity : AppCompatActivity() {
         val btnClear = sheetView.findViewById<View>(R.id.btnSheetClearLogs)
         val btnClose = sheetView.findViewById<View>(R.id.btnSheetCloseLogs)
 
-        activeLogsDialog = sheetDialog
+        activeDiagDialog = sheetDialog
+        activeDiagModeStatusView = tvDiagMode
+        activeDiagHotspotDescView = tvDiagDesc
+        activeDiagHotspotBtn = btnDiagHotspot
         activeLogsCountView = tvCount
         activeLogsTextView = tvLogs
         activeLogsScrollView = scrollLogs
 
+        btnDiagHotspot.setOnClickListener {
+            toggleLocalHotspot()
+        }
+
+        updateAuthAndModeUi()
+        updateLocalHotspotControls(latestHotspotEnabled, latestHotspotTransitioning)
         renderLogsIntoSheet(ServiceStateHolder.logs.value)
 
         btnCopy.setOnClickListener {
@@ -491,8 +543,11 @@ class MainActivity : AppCompatActivity() {
 
         btnClose.setOnClickListener { sheetDialog.dismiss() }
         sheetDialog.setOnDismissListener {
-            if (activeLogsDialog === sheetDialog) {
-                activeLogsDialog = null
+            if (activeDiagDialog === sheetDialog) {
+                activeDiagDialog = null
+                activeDiagModeStatusView = null
+                activeDiagHotspotDescView = null
+                activeDiagHotspotBtn = null
                 activeLogsCountView = null
                 activeLogsTextView = null
                 activeLogsScrollView = null
@@ -539,16 +594,6 @@ class MainActivity : AppCompatActivity() {
         sheetDialog.show()
     }
 
-    private fun updateBatteryOptButtonText() {
-        val pm = getSystemService(PowerManager::class.java)
-        val ignored = pm != null && pm.isIgnoringBatteryOptimizations(packageName)
-        binding.tabSettings.btnBatteryOptimization.text = if (ignored) {
-            "电池优化已设为无限制（后台保活已开启）"
-        } else {
-            "电池优化设置（建议设为无限制防息屏断连）"
-        }
-    }
-
     private fun dispatchFileToPc(uri: Uri) {
         if (!ServiceStateHolder.isRunning.value || ServiceStateHolder.connectedCount.value <= 0) {
             Toast.makeText(this, "请先启动 BLE 服务并连接电脑后再发送文件", Toast.LENGTH_SHORT).show()
@@ -568,43 +613,26 @@ class MainActivity : AppCompatActivity() {
                 cm.setPrimaryClip(ClipData.newPlainText("AirTether", copyText))
                 Toast.makeText(this, "已复制到手机剪贴板", Toast.LENGTH_SHORT).show()
             }
-            return
-        }
-
-        if (intent?.action != Intent.ACTION_SEND) return
-        val type = intent.type
-        // Clear action immediately so configuration changes (e.g. rotation) don't replay the share
-        intent.action = null
-
-        if (type == null) return
-        if (type == "text/plain") {
-            val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim() ?: return
-            val isUrl = sharedText.startsWith("http://", true) || sharedText.startsWith("https://", true)
-            if (BleHotspotService.sendClipboardToPc(sharedText, openInBrowser = isUrl)) {
-                Toast.makeText(this, "已接力发送到电脑", Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(this, "请先启动 BLE 服务并连接电脑", Toast.LENGTH_SHORT).show()
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-            } else {
-                intent.getParcelableExtra(Intent.EXTRA_STREAM)
-            }
-            if (streamUri != null) {
-                dispatchFileToPc(streamUri)
-            }
         }
     }
 
     private fun updateNotifMirrorUi() {
-        val enabled = NotificationMirrorPrefs.isEnabled(this)
         val hasAccess = NotificationMirrorPrefs.hasNotificationAccess(this)
+        val enabledPref = NotificationMirrorPrefs.isEnabled(this)
+        val otpPref = NotificationMirrorPrefs.isOtpSyncEnabled(this)
+        val effectiveEnabled = hasAccess && enabledPref
+        val effectiveOtp = hasAccess && otpPref
         val count = NotificationMirrorPrefs.getWhitelist(this).size
-        binding.tabSettings.tvNotifMirrorStatus.text = when {
-            !enabled -> "已关闭（白名单已选 $count 个应用）"
-            !hasAccess -> "未授予通知使用权，请点击下方按钮开启"
+
+        val settingsUi = binding.tabSettings
+        isUpdatingNotifSwitches = true
+        settingsUi.swNotifMirror.isChecked = effectiveEnabled
+        settingsUi.swOtpSync.isChecked = effectiveOtp
+        isUpdatingNotifSwitches = false
+
+        settingsUi.tvNotifMirrorStatus.text = when {
+            !hasAccess -> "未授予通知使用权，请点击开关前往系统开启授权"
+            !effectiveEnabled -> "已关闭（白名单已选 $count 个应用）"
             else -> "已启用 · 正在镜像 $count 个白名单应用通知"
         }
     }
@@ -847,6 +875,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun toggleLocalHotspot() {
         if (isHotspotCommandInFlight || latestHotspotTransitioning) return
+        if (!hotspotController.isHotspotControlAvailable()) {
+            Toast.makeText(this, "当前处于基础模式，请先启动 Shizuku 或授予 Root 权限", Toast.LENGTH_SHORT).show()
+            return
+        }
         val targetEnable = !latestHotspotEnabled
         val label = if (targetEnable) "开启" else "关闭"
         isHotspotCommandInFlight = true
@@ -858,7 +890,7 @@ class MainActivity : AppCompatActivity() {
                 if (result.success) {
                     latestHotspotEnabled = targetEnable
                     ServiceStateHolder.addLog("本地${label}热点成功")
-                    showAnchoredSnackbar("热点${label}成功")
+                    Toast.makeText(this@MainActivity, "热点${label}成功", Toast.LENGTH_SHORT).show()
                     if (targetEnable) {
                         hotspotController.refreshAutoSsid()
                         updateSsidInfoText()
@@ -892,12 +924,24 @@ class MainActivity : AppCompatActivity() {
             this,
             if (enabled) R.color.hero_card_stroke_connected else R.color.card_stroke
         )
-        dash.cardHotspotTile.isEnabled = !busy
 
-        val btn = dash.btnToggleHotspotLocal
+        val canControl = hotspotController.isHotspotControlAvailable()
+        activeDiagHotspotDescView?.text = when {
+            !canControl -> "当前运行于基础模式（未检测到 Shizuku / Root），仅支持基础互联与文件快传"
+            enabled -> "便携式热点当前已开启，点击下方按钮可测试关闭"
+            else -> "便携式热点当前已关闭，点击下方按钮可测试开启"
+        }
+
+        val btn = activeDiagHotspotBtn ?: return
         btn.stateListAnimator = null
         btn.elevation = 0f
-        if (busy) {
+        if (!canControl) {
+            btn.isEnabled = false
+            btn.text = "基础模式不可用（需 Shizuku / Root）"
+            btn.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_neutral_soft))
+            btn.strokeWidth = 0
+            btn.setTextColor(ContextCompat.getColor(this, R.color.status_neutral))
+        } else if (busy) {
             btn.isEnabled = false
             btn.text = "正在切换热点..."
         } else if (enabled) {
@@ -1076,7 +1120,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             ServiceStateHolder.logs.collect { lines ->
                 binding.tabSettings.tvSettingsLogCount.text = "${lines.size} 条"
-                if (activeLogsDialog?.isShowing == true) {
+                if (activeDiagDialog?.isShowing == true) {
                     renderLogsIntoSheet(lines)
                 }
             }
@@ -1154,6 +1198,8 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             rootAvailable = hotspotController.isRootAvailable()
             updateAuthAndModeUi()
+            localMonitor?.refreshSnapshot()
+            BleHotspotService.refreshStatusNow()
             triggerAutoSsidRefresh(silent = true)
         }
     }
@@ -1161,63 +1207,89 @@ class MainActivity : AppCompatActivity() {
     private fun updateAuthAndModeUi() {
         val missingPerms = missingPermissions()
         val hasMissingPerms = missingPerms.isNotEmpty()
+        val batteryIgnored = isBatteryOptimizationIgnored()
+        val hasBatteryWarning = !batteryIgnored
+
         val dash = binding.tabDashboard
         val settingsUi = binding.tabSettings
+
+        // Dashboard top warning ONLY checks core runtime permissions & battery optimization status
+        // (sub-feature permissions like Notification Listener and optional Shizuku do NOT trigger this warning)
         dash.layoutPermWarning.visibility = if (hasMissingPerms) View.VISIBLE else View.GONE
         if (hasMissingPerms) {
-            dash.tvPermWarning.text = "缺少 ${missingPerms.size} 项运行时权限（蓝牙 / 电话状态）"
+            dash.tvPermWarning.text = "缺少 ${missingPerms.size} 项核心运行权限（蓝牙 / 电话 / 通知）"
         }
+        dash.layoutBatteryWarning.visibility = if (hasBatteryWarning) View.VISIBLE else View.GONE
+        dash.cardAuthWarning.visibility = if (hasMissingPerms || hasBatteryWarning) View.VISIBLE else View.GONE
+
+        // Redesigned Settings -> System Permissions & Keep-Alive card
+        val allCoreReady = !hasMissingPerms && batteryIgnored
+        settingsUi.tvKeepAliveStatus.text = if (allCoreReady) "全部就绪" else "待完善"
+        settingsUi.tvKeepAliveStatus.setTextColor(
+            ContextCompat.getColor(this, if (allCoreReady) R.color.status_green else R.color.status_amber)
+        )
+        settingsUi.tvKeepAliveStatus.setBackgroundResource(
+            if (allCoreReady) R.drawable.bg_pill_green else R.drawable.bg_pill_amber
+        )
+
+        settingsUi.tvRuntimePermState.text = if (hasMissingPerms) {
+            "缺少 ${missingPerms.size} 项核心权限（蓝牙 / 电话 / 通知）"
+        } else {
+            "核心运行权限已全部授予"
+        }
+        settingsUi.btnSettingsCheckPerms.text = if (hasMissingPerms) "立即授权" else "已授权"
+
+        settingsUi.tvBatteryOptState.text = if (batteryIgnored) {
+            "已设为无限制（后台保活已就绪）"
+        } else {
+            "受系统省电策略限制，息屏后可能断连"
+        }
+        settingsUi.btnBatteryOptimization.text = if (batteryIgnored) "已无限制" else "去设置"
 
         val shizukuRunning = hotspotController.isShizukuAvailable()
         val shizukuGranted = hotspotController.isShizukuGranted()
         val isRootOk = rootAvailable == true
         val mode = hotspotController.mode
 
-        val (statusText, statusColorRes, pillBgRes, privWarnText, showShizukuBtn) = when (mode) {
+        val (statusText, statusColorRes, pillBgRes, privDetailText) = when (mode) {
             HotspotMode.SHIZUKU -> when {
-                shizukuGranted -> Quint("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
-                shizukuRunning -> Quint("Shizuku 待授权", R.color.status_amber, R.drawable.bg_pill_amber, "当前为 Shizuku 模式，请点击右侧按钮完成授权", true)
-                else -> Quint("Shizuku 未启动", R.color.status_red, R.drawable.bg_pill_red, "当前为 Shizuku 模式，请先启动 Shizuku 服务", false)
+                shizukuGranted -> Quad("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Shizuku 已授权，支持远程开关手机热点")
+                shizukuRunning -> Quad("Shizuku 待授权", R.color.status_amber, R.drawable.bg_pill_amber, "检测到 Shizuku 运行中，点击右侧按钮完成授权；未授权时以基础模式运行")
+                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "Shizuku 未启动，当前以基础模式运行（支持互联与快传，热点开关不可用）")
             }
             HotspotMode.ROOT -> when (rootAvailable) {
-                null -> Quint("检测 Root 中...", R.color.status_amber, R.drawable.bg_pill_amber, null, false)
-                true -> Quint("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
-                false -> Quint("无 Root 权限", R.color.status_red, R.drawable.bg_pill_red, "当前为 Root 模式，但未检测到 Root 权限", false)
+                null -> Quad("检测 Root 中...", R.color.status_amber, R.drawable.bg_pill_amber, "正在检测 Root 特权通道...")
+                true -> Quad("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Root 已授权，支持远程开关手机热点")
+                false -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未检测到 Root 权限，当前以基础模式运行（支持互联与快传）")
             }
             HotspotMode.AUTO -> when {
-                shizukuGranted -> Quint("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
-                isRootOk -> Quint("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, null, false)
-                rootAvailable == null -> Quint("检测环境中...", R.color.status_amber, R.drawable.bg_pill_amber, null, false)
-                shizukuRunning -> Quint("待授权 Shizuku", R.color.status_amber, R.drawable.bg_pill_amber, "检测到 Shizuku 正在运行，请授权以启用热点控制", true)
-                else -> Quint("未就绪", R.color.status_red, R.drawable.bg_pill_red, "请启动并授权 Shizuku（或授予 Root 权限）以控制热点", false)
+                shizukuGranted -> Quad("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Shizuku 已授权，支持远程开关手机热点")
+                isRootOk -> Quad("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Root 已授权，支持远程开关手机热点")
+                rootAvailable == null -> Quad("检测环境中...", R.color.status_amber, R.drawable.bg_pill_amber, "正在检测 Shizuku / Root 特权状态...")
+                shizukuRunning -> Quad("待授权 Shizuku", R.color.status_amber, R.drawable.bg_pill_amber, "Shizuku 已运行但尚未授权，当前以基础模式运行")
+                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未启动 Shizuku/Root，当前以基础模式运行（可正常基础互联与文件快传）")
             }
         }
 
         val color = ContextCompat.getColor(this, statusColorRes)
-        dash.tvActiveModeStatus.text = statusText
-        dash.tvActiveModeStatus.setTextColor(color)
-        dash.tvActiveModeStatus.setBackgroundResource(pillBgRes)
-
         settingsUi.tvSettingsModeStatus.text = statusText
         settingsUi.tvSettingsModeStatus.setTextColor(color)
         settingsUi.tvSettingsModeStatus.setBackgroundResource(pillBgRes)
+        settingsUi.tvPrivilegeStateDetail.text = privDetailText
+        settingsUi.btnSettingsCheckShizuku.text = if (shizukuRunning && !shizukuGranted) "授权 Shizuku" else "刷新状态"
 
-        val hasPrivWarning = privWarnText != null
-        dash.layoutPrivWarning.visibility = if (hasPrivWarning) View.VISIBLE else View.GONE
-        if (hasPrivWarning) {
-            dash.tvPrivWarning.text = privWarnText
-            dash.btnRequestShizuku.visibility = if (showShizukuBtn) View.VISIBLE else View.GONE
+        activeDiagModeStatusView?.let { v ->
+            v.text = statusText
+            v.setTextColor(color)
+            v.setBackgroundResource(pillBgRes)
         }
-
-        dash.cardAuthWarning.visibility =
-            if (hasMissingPerms || hasPrivWarning) View.VISIBLE else View.GONE
+        updateLocalHotspotControls(latestHotspotEnabled, latestHotspotTransitioning)
     }
 
-    private data class Quint<A, B, C, D, E>(
+    private data class Quad<A, B, C, D>(
         val first: A,
         val second: B,
         val third: C,
-        val fourth: D,
-        val fifth: E
+        val fourth: D
     )
 }

@@ -64,13 +64,14 @@ object BleProtocol {
         val networkType: NetworkType = NetworkType.NONE,
         val batteryPercent: Int = -1,
         val ssid: String = "",
-        val isCharging: Boolean = false
+        val isCharging: Boolean = false,
+        val isBasicMode: Boolean = false
     )
 
     /**
      * Encodes [HotspotStatus] into a compact binary payload:
      * [0] version (0x01)
-     * [1] flags: bits 0..1 = hotspotState (0 = OFF, 1 = ON, 2 = TRANSITIONING), bit 2 (0x04) = isCharging
+     * [1] flags: bits 0..1 = hotspotState (0 = OFF, 1 = ON, 2 = TRANSITIONING), bit 2 (0x04) = isCharging, bit 3 (0x08) = isBasicMode
      * [2] signalBars (0..4)
      * [3] networkType (0..4)
      * [4] batteryPercent (0..100, or 255 if unknown)
@@ -89,10 +90,11 @@ object BleProtocol {
             else -> 0
         }
         val chargingBit = if (status.isCharging) 0x04 else 0
+        val basicModeBit = if (status.isBasicMode) 0x08 else 0
 
         val result = ByteArray(headerSize + ssidLen)
         result[0] = PROTOCOL_VERSION
-        result[1] = (hsBits or chargingBit).toByte()
+        result[1] = (hsBits or chargingBit or basicModeBit).toByte()
         result[2] = status.signalBars.coerceIn(0, 4).toByte()
         result[3] = status.networkType.code
         result[4] = if (status.batteryPercent in 0..100) status.batteryPercent.toByte() else 0xFF.toByte()

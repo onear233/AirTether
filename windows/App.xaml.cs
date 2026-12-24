@@ -142,6 +142,8 @@ public partial class App : System.Windows.Application
         _trayHostWindow.Hide();
 
         _client = new BleHotspotClient(_settings);
+        _client.MessageLogged += msg => AppLogger.Log("BLE", msg);
+        AppLogger.Log("APP", $"AirTether 启动 (v1.1.0), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
         _callNotifier = new IncomingCallNotifier(_client);
         _wifiConnector = new WifiAutoConnector();
         _proximityLock = new ProximityLockService(_client, _settings);
@@ -161,9 +163,21 @@ public partial class App : System.Windows.Application
             ExitApplication);
         _flyout.ApplyTaskbarTheme(_isLightTaskbar);
 
-        _wifiConnector.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
-        _proximityLock.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
-        _fileTransfer.StatusChanged += msg => _flyout.SetWifiStatusMessage(msg);
+        _wifiConnector.StatusChanged += msg =>
+        {
+            AppLogger.Log("WIFI", msg);
+            _flyout.SetWifiStatusMessage(msg);
+        };
+        _proximityLock.StatusChanged += msg =>
+        {
+            AppLogger.Log("PROX", msg);
+            _flyout.SetWifiStatusMessage(msg);
+        };
+        _fileTransfer.StatusChanged += msg =>
+        {
+            AppLogger.Log("XFER", msg);
+            _flyout.SetWifiStatusMessage(msg);
+        };
         _fileTransfer.ProgressChanged += prog => _flyout.SetTransferProgress(prog);
 
         SetupTrayIcons();
@@ -634,6 +648,12 @@ public partial class App : System.Windows.Application
         if (_client is null || _settings is null || _client.ConnectionState != BleConnectionState.Connected)
             return;
 
+        if (_client.CurrentStatus.IsBasicMode)
+        {
+            _flyout?.SetWifiStatusMessage("手机端运行于基础模式下，无法远程开关热点");
+            return;
+        }
+
         bool turningOn = !_client.CurrentStatus.HotspotEnabled;
         if (turningOn && _settings.AutoConnectHotspotWifi)
         {
@@ -784,7 +804,15 @@ public partial class App : System.Windows.Application
         {
             if (_client?.ConnectionState == BleConnectionState.Connected)
             {
-                await ToggleHotspotFromUiAsync();
+                if (_client.CurrentStatus.IsBasicMode)
+                {
+                    _flyout?.SetWifiStatusMessage("手机端运行于基础模式下，无法远程开关热点");
+                    _flyout?.ShowFlyout();
+                }
+                else
+                {
+                    await ToggleHotspotFromUiAsync();
+                }
             }
             else
             {

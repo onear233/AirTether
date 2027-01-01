@@ -26,6 +26,12 @@ object ServiceStateHolder {
     private val _connectedCount = MutableStateFlow(0)
     val connectedCount: StateFlow<Int> = _connectedCount.asStateFlow()
 
+    private val _connectedDeviceNames = MutableStateFlow<List<String>>(emptyList())
+    val connectedDeviceNames: StateFlow<List<String>> = _connectedDeviceNames.asStateFlow()
+
+    private val _isFindingPhone = MutableStateFlow(false)
+    val isFindingPhone: StateFlow<Boolean> = _isFindingPhone.asStateFlow()
+
     private val _status = MutableStateFlow(BleProtocol.HotspotStatus())
     val status: StateFlow<BleProtocol.HotspotStatus> = _status.asStateFlow()
 
@@ -47,6 +53,15 @@ object ServiceStateHolder {
 
     fun setConnectedCount(count: Int) {
         _connectedCount.value = count
+    }
+
+    fun setConnectedDevices(names: List<String>) {
+        _connectedDeviceNames.value = names
+        _connectedCount.value = names.size
+    }
+
+    fun setFindingPhone(ringing: Boolean) {
+        _isFindingPhone.value = ringing
     }
 
     fun setStatus(status: BleProtocol.HotspotStatus) {

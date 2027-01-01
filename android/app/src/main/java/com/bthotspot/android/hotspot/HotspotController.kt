@@ -25,8 +25,9 @@ import java.util.concurrent.TimeUnit
 
 enum class HotspotMode(val key: String, val displayName: String) {
     AUTO("auto", "自动选择"),
+    SHIZUKU("shizuku", "Shizuku 模式"),
     ROOT("root", "Root 模式"),
-    SHIZUKU("shizuku", "Shizuku 模式");
+    BASIC("basic", "基础模式");
 
     companion object {
         fun fromKey(key: String?): HotspotMode = entries.firstOrNull { it.key == key } ?: AUTO
@@ -107,6 +108,7 @@ class HotspotController(private val context: Context) {
         return when (mode) {
             HotspotMode.SHIZUKU -> isShizukuGranted()
             HotspotMode.ROOT -> cachedRootAvailable == true
+            HotspotMode.BASIC -> false
             HotspotMode.AUTO -> isShizukuGranted() || cachedRootAvailable == true
         }
     }
@@ -241,6 +243,7 @@ class HotspotController(private val context: Context) {
         return when (mode) {
             HotspotMode.SHIZUKU -> executeViaShizuku(enabled)
             HotspotMode.ROOT -> executeViaRoot(enabled)
+            HotspotMode.BASIC -> TetheringHelper.Result(false, "当前处于基础模式，不支持远程控制热点")
             HotspotMode.AUTO -> {
                 if (isShizukuGranted()) {
                     val res = executeViaShizuku(enabled)

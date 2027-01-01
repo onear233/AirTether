@@ -70,7 +70,7 @@
             android:paddingTop="4dp"
             android:paddingEnd="10dp"
             android:paddingBottom="4dp"
-            android:text="v1.2.0"
+            android:text="v1.3.0"
             android:textColor="@color/accent_blue"
             android:textSize="11sp"
             android:textStyle="bold" />
@@ -85,6 +85,10 @@
         <include
             android:id="@+id/tabDashboard"
             layout="@layout/layout_tab_dashboard" />
+
+        <include
+            android:id="@+id/tabDevices"
+            layout="@layout/layout_tab_devices" />
 
         <include
             android:id="@+id/tabSettings"

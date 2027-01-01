@@ -136,6 +136,16 @@ class BleHotspotService : Service() {
             return true
         }
 
+        fun toggleFindPhoneLocal(): Boolean {
+            val svc = activeInstance ?: return false
+            if (ServiceStateHolder.isFindingPhone.value) {
+                svc.findPhoneManager.stopRinging()
+            } else {
+                svc.findPhoneManager.startRinging()
+            }
+            return true
+        }
+
         fun syncPeerCapabilities() {
             activeInstance?.sendPeerCapabilitiesToPc()
         }
@@ -289,7 +299,8 @@ class BleHotspotService : Service() {
         lastNotifiedStatus = null
         ServiceStateHolder.setRunning(false)
         ServiceStateHolder.setAdvertising(false)
-        ServiceStateHolder.setConnectedCount(0)
+        ServiceStateHolder.setConnectedDevices(emptyList())
+        ServiceStateHolder.setFindingPhone(false)
         requestQuickTileRefresh()
         ServiceStateHolder.addLog("BLE 后台服务已停止")
         serviceScope.cancel()
@@ -480,13 +491,21 @@ class BleHotspotService : Service() {
     }
 
     @SuppressLint("MissingPermission")
+    private fun publishConnectedDevices() {
+        val names = airTetherClients.entries.map { (addr, dev) ->
+            runCatching { dev.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: addr
+        }
+        ServiceStateHolder.setConnectedDevices(names)
+    }
+
+    @SuppressLint("MissingPermission")
     private fun markAirTetherClientActive(device: BluetoothDevice) {
         val addr = device.address
         connectedDevices[addr] = device
         val isNewClient = airTetherClients.putIfAbsent(addr, device) == null
         if (isNewClient) {
             val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: addr
-            ServiceStateHolder.setConnectedCount(airTetherClients.size)
+            publishConnectedDevices()
             ServiceStateHolder.addLog("电脑已连接: $name ($addr)")
             refreshNotificationText()
             requestQuickTileRefresh()
@@ -495,7 +514,7 @@ class BleHotspotService : Service() {
 
     private fun removeAirTetherClient(addr: String, reason: String? = null) {
         val removed = airTetherClients.remove(addr)
-        ServiceStateHolder.setConnectedCount(airTetherClients.size)
+        publishConnectedDevices()
         if (removed != null) {
             if (!reason.isNullOrBlank()) {
                 ServiceStateHolder.addLog(reason)
@@ -690,6 +709,7 @@ class BleHotspotService : Service() {
         simCallResetJob = null
         connectedDevices.clear()
         airTetherClients.clear()
+        publishConnectedDevices()
         subscribedDevices.clear()
         subscribedCallDevices.clear()
         subscribedEventDevices.clear()
@@ -1197,6 +1217,7 @@ class BleHotspotService : Service() {
     }
 
     private fun onFindPhoneStateChanged(ringing: Boolean) {
+        ServiceStateHolder.setFindingPhone(ringing)
         val nm = getSystemService(NotificationManager::class.java)
         if (ringing) {
             val stopIntent = Intent(this, BleHotspotService::class.java).apply {

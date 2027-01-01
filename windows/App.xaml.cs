@@ -45,6 +45,7 @@ public partial class App : System.Windows.Application
     private SettingsWindow? _settingsWindow;
     private Window? _trayHostWindow;
     private PeerCapabilities _peerCaps = new();
+    private readonly Dictionary<ulong, PeerCapabilities> _peerCapsByDevice = new();
 
     private TrayNotifyIcon? _signalNotifyIcon;
     private TrayNotifyIcon? _networkNotifyIcon;
@@ -143,7 +144,7 @@ public partial class App : System.Windows.Application
 
         _client = new BleHotspotClient(_settings);
         _client.MessageLogged += msg => AppLogger.Log("BLE", msg);
-        AppLogger.Log("APP", $"AirTether 启动 (v1.2.0), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
+        AppLogger.Log("APP", $"AirTether 启动 (v1.3.1), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
         _callNotifier = new IncomingCallNotifier(_client);
         _wifiConnector = new WifiAutoConnector();
         _proximityLock = new ProximityLockService(_client, _settings);
@@ -183,9 +184,18 @@ public partial class App : System.Windows.Application
         SetupTrayIcons();
 
         _client.StateChanged += () => Dispatcher.BeginInvoke(OnClientStateChanged);
-        _client.CallStateChanged += call => Dispatcher.BeginInvoke(() =>
-            _callNotifier?.HandleCallState(call, _client?.ConnectedDeviceName ?? "手机"));
-        _client.EventJsonReceived += json => Dispatcher.BeginInvoke(() => OnBleEventJsonReceived(json));
+        _client.DeviceCallStateChanged += (addr, name, call) => Dispatcher.BeginInvoke(() =>
+            _callNotifier?.HandleCallState(call, string.IsNullOrWhiteSpace(name) ? "手机" : name, addr));
+        _client.DeviceEventJsonReceived += (addr, name, json) => Dispatcher.BeginInvoke(() =>
+            OnBleEventJsonReceived(addr, name, json));
+        _client.DeviceStatusChanged += (addr, name, status) => Dispatcher.BeginInvoke(() =>
+            _batteryAlert?.HandleDeviceStatus(addr, status, string.IsNullOrWhiteSpace(name) ? "手机" : name));
+        _client.DeviceDisconnected += addr => Dispatcher.BeginInvoke(() =>
+        {
+            _peerCapsByDevice.Remove(addr);
+            _batteryAlert?.ResetDevice(addr);
+            _proximityLock?.OnDeviceDisconnected(addr);
+        });
 
         UpdateTrayIcons(force: true);
 
@@ -496,7 +506,7 @@ public partial class App : System.Windows.Application
         }
     }
 
-    private void OnBleEventJsonReceived(string json)
+    private void OnBleEventJsonReceived(ulong sourceAddress, string sourceDeviceName, string json)
     {
         if (_settings is null || _callNotifier is null || _fileTransfer is null || _client is null)
             return;
@@ -506,7 +516,7 @@ public partial class App : System.Windows.Application
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             string type = root.TryGetProperty("t", out var tProp) ? tProp.GetString() ?? "" : "";
-            string deviceName = string.IsNullOrWhiteSpace(_client.ConnectedDeviceName) ? "手机" : _client.ConnectedDeviceName;
+            string deviceName = string.IsNullOrWhiteSpace(sourceDeviceName) ? "手机" : sourceDeviceName;
 
             switch (type)
             {
@@ -579,10 +589,13 @@ public partial class App : System.Windows.Application
                 case "find_state":
                     {
                         bool ringing = root.TryGetProperty("ringing", out var rProp) && rProp.GetBoolean();
-                        _isFindingPhone = ringing;
-                        _flyout?.SetFindPhoneState(ringing);
-                        UpdateFindPhoneMenuItem();
-                        _flyout?.SetWifiStatusMessage(ringing ? "手机正在响铃寻机中..." : "手机已停止响铃");
+                        if (_client.ConnectedDeviceAddress == sourceAddress)
+                        {
+                            _isFindingPhone = ringing;
+                            _flyout?.SetFindPhoneState(ringing);
+                            UpdateFindPhoneMenuItem();
+                        }
+                        _flyout?.SetWifiStatusMessage(ringing ? $"{deviceName} 正在响铃寻机中..." : $"{deviceName} 已停止响铃");
                         break;
                     }
                 case "notif":
@@ -592,7 +605,7 @@ public partial class App : System.Windows.Application
                         string app = root.TryGetProperty("app", out var a) ? a.GetString() ?? "手机通知" : "手机通知";
                         string title = root.TryGetProperty("title", out var ti) ? ti.GetString() ?? "" : "";
                         string body = root.TryGetProperty("text", out var bd) ? bd.GetString() ?? "" : "";
-                        _callNotifier.ShowMirroredNotification(key, app, title, body, deviceName);
+                        _callNotifier.ShowMirroredNotification(key, app, title, body, deviceName, sourceAddress);
                         break;
                     }
                 case "xfer_ready":
@@ -605,7 +618,9 @@ public partial class App : System.Windows.Application
                         bool needHotspot = root.TryGetProperty("needHotspot", out var nhP) && nhP.GetBoolean();
                         if (!string.IsNullOrWhiteSpace(ip) && port > 0 && !string.IsNullOrWhiteSpace(token))
                         {
-                            _fileTransfer.HandleIncomingTransferOffer(ip, port, token, name, size, needHotspot);
+                            string? sourceSsid = _client.GetConnectedDevicesSnapshot()
+                                .FirstOrDefault(d => d.Address == sourceAddress).Status?.Ssid;
+                            _fileTransfer.HandleIncomingTransferOffer(ip, port, token, name, size, needHotspot, sourceAddress, sourceSsid);
                         }
                         break;
                     }
@@ -619,12 +634,12 @@ public partial class App : System.Windows.Application
                 case "dev_far_away":
                     {
                         short simRssi = root.TryGetProperty("rssi", out var rp) ? (short)rp.GetInt32() : (short)-98;
-                        _proximityLock?.SimulateFarAway(simRssi);
+                        _proximityLock?.SimulateFarAway(simRssi, sourceAddress);
                         _callNotifier.ShowFileTransferToast(
                             "模拟手机已走远",
                             _settings.EnableProximityLock
-                                ? $"已收到远离信号 ({simRssi} dBm)，即将触发锁屏"
-                                : $"已收到远离信号 ({simRssi} dBm)，如需锁屏请在设置中开启离开自动锁屏");
+                                ? $"已收到 {deviceName} 远离信号 ({simRssi} dBm)，即将触发锁屏"
+                                : $"已收到 {deviceName} 远离信号 ({simRssi} dBm)，如需锁屏请在设置中开启离开自动锁屏");
                         break;
                     }
                 case "peer_caps":
@@ -632,17 +647,28 @@ public partial class App : System.Windows.Application
                         bool notifMirror = !root.TryGetProperty("notifMirror", out var nmP) || nmP.GetBoolean();
                         bool notifAccess = !root.TryGetProperty("notifAccess", out var naP) || naP.GetBoolean();
                         bool otpSync = !root.TryGetProperty("otpSync", out var osP) || osP.GetBoolean();
-                        _peerCaps = new PeerCapabilities(
+                        bool proxLock = !root.TryGetProperty("proxLock", out var plP) || plP.GetBoolean();
+                        bool batteryAlerts = !root.TryGetProperty("batteryAlerts", out var baP) || baP.GetBoolean();
+                        var caps = new PeerCapabilities(
                             Known: true,
                             NotificationMirrorEnabled: notifMirror,
                             NotificationAccessGranted: notifAccess,
-                            OtpSyncEnabled: otpSync);
-                        _settingsWindow?.UpdatePeerCapabilityHint(
-                            _client.ConnectionState == BleConnectionState.Connected,
-                            _peerCaps);
+                            OtpSyncEnabled: otpSync,
+                            ProximityLockEnabled: proxLock,
+                            BatteryAlertsEnabled: batteryAlerts);
+                        _peerCapsByDevice[sourceAddress] = caps;
+                        _proximityLock?.SetDeviceEnabled(sourceAddress, proxLock);
+                        _batteryAlert?.SetDeviceEnabled(sourceAddress, batteryAlerts);
+                        if (_client.ConnectedDeviceAddress == sourceAddress)
+                        {
+                            _peerCaps = caps;
+                            _settingsWindow?.UpdatePeerCapabilityHint(
+                                _client.ConnectionState == BleConnectionState.Connected,
+                                _peerCaps);
+                        }
                         if ((_settings.EnableNotificationMirror || _settings.EnableOtpAutoCopy) && !notifAccess)
                         {
-                            _flyout?.SetWifiStatusMessage("提示：手机端尚未开启通知使用权");
+                            _flyout?.SetWifiStatusMessage($"提示：{deviceName} 尚未开启通知使用权");
                         }
                         break;
                     }
@@ -691,13 +717,13 @@ public partial class App : System.Windows.Application
 
         if (_client is null || _settings is null) return;
 
-        _batteryAlert?.HandleStatus(_client.ConnectionState, _client.CurrentStatus, _client.ConnectedDeviceName);
-
         if (_client.ConnectionState != BleConnectionState.Connected)
         {
+            _batteryAlert?.Reset();
             _lastKnownHotspotEnabled = false;
             _pendingAutoConnect = false;
             _peerCaps = new PeerCapabilities();
+            _peerCapsByDevice.Clear();
             _settingsWindow?.UpdatePeerCapabilityHint(false, _peerCaps);
             if (_isFindingPhone)
             {

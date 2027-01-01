@@ -92,7 +92,7 @@ class BleHotspotService : Service() {
                 put("text", trimmed)
                 put("open", openInBrowser)
             }.toString()
-            if (!svc.sendEventJsonToPc(json)) return false
+            if (!svc.sendEventJsonToPc(json, requiredFeature = DeviceFeature.WEB_HANDOFF)) return false
             ServiceStateHolder.addLog("已发送剪贴板到电脑 (${trimmed.length} 字符)")
             return true
         }
@@ -115,7 +115,7 @@ class BleHotspotService : Service() {
                 put("t", "dev_far_away")
                 put("rssi", -98)
             }.toString()
-            if (!svc.sendEventJsonToPc(json)) return false
+            if (!svc.sendEventJsonToPc(json, requiredFeature = DeviceFeature.PROXIMITY_LOCK)) return false
             ServiceStateHolder.addLog("[开发者模式] 已向电脑发送模拟远离信号 (-98 dBm)")
             return true
         }
@@ -131,7 +131,7 @@ class BleHotspotService : Service() {
                 put("title", "模拟手机通知")
                 put("text", "这是一条来自手机端开发者模式的测试通知 ($timeStr)")
             }.toString()
-            if (!svc.sendEventJsonToPc(json)) return false
+            if (!svc.sendEventJsonToPc(json, requiredFeature = DeviceFeature.NOTIF_MIRROR)) return false
             ServiceStateHolder.addLog("[开发者模式] 已向电脑发送模拟手机通知")
             return true
         }
@@ -146,8 +146,12 @@ class BleHotspotService : Service() {
             return true
         }
 
-        fun syncPeerCapabilities() {
-            activeInstance?.sendPeerCapabilitiesToPc()
+        fun syncPeerCapabilities(targetAddress: String? = null) {
+            activeInstance?.sendPeerCapabilitiesToPc(targetAddress)
+        }
+
+        fun syncDeviceFeatures(address: String) {
+            activeInstance?.pushDeviceFeatures(address)
         }
 
         fun refreshStatusNow() {
@@ -186,6 +190,7 @@ class BleHotspotService : Service() {
     private val outgoingFileQueue = ArrayDeque<Uri>()
     private var outgoingQueueJob: Job? = null
     private var pendingOutgoingAck: CompletableDeferred<Unit>? = null
+    private val pendingOutgoingRemainingAcks = AtomicInteger(0)
     private var advDowngradeJob: Job? = null
 
     private var isAdvertisingStarted = false
@@ -225,7 +230,12 @@ class BleHotspotService : Service() {
             onFindPhoneStateChanged(ringing)
         }
         AirTetherNotificationListener.onMirrorJsonReady = { json ->
-            sendEventJsonToPc(json)
+            val requiredFeature = when (runCatching { JSONObject(json).optString("t") }.getOrNull()) {
+                "otp" -> DeviceFeature.OTP_SYNC
+                "notif" -> DeviceFeature.NOTIF_MIRROR
+                else -> null
+            }
+            sendEventJsonToPc(json, requiredFeature = requiredFeature)
         }
         createNotificationChannel()
     }
@@ -492,10 +502,13 @@ class BleHotspotService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun publishConnectedDevices() {
-        val names = airTetherClients.entries.map { (addr, dev) ->
-            runCatching { dev.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: addr
-        }
-        ServiceStateHolder.setConnectedDevices(names)
+        val list = airTetherClients.entries
+            .map { (addr, dev) ->
+                val name = runCatching { dev.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: addr
+                ConnectedPcDevice(address = addr, name = name)
+            }
+            .sortedBy { it.address }
+        ServiceStateHolder.setConnectedDevices(list)
     }
 
     @SuppressLint("MissingPermission")
@@ -509,6 +522,8 @@ class BleHotspotService : Service() {
             ServiceStateHolder.addLog("电脑已连接: $name ($addr)")
             refreshNotificationText()
             requestQuickTileRefresh()
+            // Keep BLE connectable advertising alive so additional PCs can discover and connect concurrently.
+            scheduleRestartAdvertising(fastReconnect = false, delayMs = 600L)
         }
     }
 
@@ -679,18 +694,18 @@ class BleHotspotService : Service() {
         if (fastReconnect) {
             advDowngradeJob = serviceScope.launch {
                 delay(45_000)
-                if (isServiceInitialized && airTetherClients.isEmpty() && bluetoothAdapter?.isEnabled == true) {
+                if (isServiceInitialized && bluetoothAdapter?.isEnabled == true) {
                     startAdvertisingInternal(fastReconnect = false)
                 }
             }
         }
     }
 
-    private fun scheduleRestartAdvertising() {
+    private fun scheduleRestartAdvertising(fastReconnect: Boolean = true, delayMs: Long = 250L) {
         serviceScope.launch {
-            delay(250)
+            delay(delayMs)
             if (isServiceInitialized && bluetoothAdapter?.isEnabled == true) {
-                startAdvertisingInternal(fastReconnect = true)
+                startAdvertisingInternal(fastReconnect = fastReconnect)
             }
         }
     }
@@ -736,6 +751,14 @@ class BleHotspotService : Service() {
         }
     }
 
+    private fun statusForDevice(base: BleProtocol.HotspotStatus, address: String): BleProtocol.HotspotStatus {
+        return if (!DeviceFeaturePrefs.isEnabled(this, address, DeviceFeature.REMOTE_HOTSPOT)) {
+            base.copy(isBasicMode = true)
+        } else {
+            base
+        }
+    }
+
     private fun notifyAllSubscribed(status: BleProtocol.HotspotStatus) {
         val server = gattServer ?: return
         val char = statusCharacteristic ?: return
@@ -745,9 +768,25 @@ class BleHotspotService : Service() {
             for ((address, device) in subscribedDevices) {
                 val mtu = deviceMtu[address] ?: 23
                 val maxPayload = (mtu - 3).coerceAtLeast(20)
-                val payload = BleProtocol.encodeStatus(status, maxPayload)
+                val payload = BleProtocol.encodeStatus(statusForDevice(status, address), maxPayload)
                 notifyDeviceSerialized(server, device, char, payload)
             }
+        }
+    }
+
+    private fun pushDeviceFeatures(address: String) {
+        val server = gattServer
+        val char = statusCharacteristic
+        val statusDevice = subscribedDevices[address]
+        serviceScope.launch(Dispatchers.IO) {
+            if (server != null && char != null && statusDevice != null) {
+                val mtu = deviceMtu[address] ?: 23
+                val maxPayload = (mtu - 3).coerceAtLeast(20)
+                val tailored = statusForDevice(phoneStateMonitor.status.value, address)
+                val payload = BleProtocol.encodeStatus(tailored, maxPayload)
+                notifyDeviceSerialized(server, statusDevice, char, payload)
+            }
+            sendPeerCapabilitiesToPc(targetAddress = address)
         }
     }
 
@@ -808,6 +847,9 @@ class BleHotspotService : Service() {
                 // Only record raw GATT transport link; count as an AirTether PC client once it
                 // subscribes/interacts with our AirTether GATT service (avoids counting watches/earbuds/OS links).
                 connectedDevices[addr] = device
+                // Android automatically stops connectable advertising upon incoming BLE connection;
+                // resume balanced advertising so other PCs can still discover and connect concurrently.
+                scheduleRestartAdvertising(fastReconnect = false, delayMs = 600L)
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedDevices.remove(addr)
                 subscribedDevices.remove(addr)
@@ -843,7 +885,8 @@ class BleHotspotService : Service() {
                 BleProtocol.STATUS_CHAR_UUID -> {
                     markAirTetherClientActive(device)
                     val mtu = deviceMtu[device.address] ?: 512
-                    val full = BleProtocol.encodeStatus(phoneStateMonitor.status.value, mtu.coerceAtLeast(64))
+                    val tailored = statusForDevice(phoneStateMonitor.status.value, device.address)
+                    val full = BleProtocol.encodeStatus(tailored, mtu.coerceAtLeast(64))
                     val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                 }
@@ -943,12 +986,13 @@ class BleHotspotService : Service() {
                             BleProtocol.STATUS_CHAR_UUID -> {
                                 val char = statusCharacteristic
                                 if (char != null && server != null) {
-                                    val payload = BleProtocol.encodeStatus(phoneStateMonitor.status.value, maxPayload)
+                                    val tailored = statusForDevice(phoneStateMonitor.status.value, device.address)
+                                    val payload = BleProtocol.encodeStatus(tailored, maxPayload)
                                     notifyDeviceSerialized(server, device, char, payload)
                                 }
                             }
                             BleProtocol.EVENT_UP_CHAR_UUID -> {
-                                sendPeerCapabilitiesToPc()
+                                sendPeerCapabilitiesToPc(targetAddress = device.address)
                             }
                         }
                     }
@@ -1011,6 +1055,11 @@ class BleHotspotService : Service() {
                 BleProtocol.Command.HOTSPOT_ON,
                 BleProtocol.Command.HOTSPOT_OFF,
                 BleProtocol.Command.HOTSPOT_TOGGLE -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.REMOTE_HOTSPOT)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭远程热点权限，忽略指令")
+                        pushDeviceFeatures(fromAddress)
+                        return@launch
+                    }
                     if (!hotspotController.isHotspotControlAvailable()) {
                         ServiceStateHolder.addLog("当前处于基础模式（Shizuku/Root 未就绪），已忽略远程热点指令")
                         phoneStateMonitor.refreshSnapshot()
@@ -1061,10 +1110,18 @@ class BleHotspotService : Service() {
                     ServiceStateHolder.addLog(if (res.success) "已静音来电铃声" else "静音失败: ${res.error}")
                 }
                 BleProtocol.Command.FIND_PHONE_START -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FIND_PHONE)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭查找设备权限，忽略指令")
+                        return@launch
+                    }
                     ServiceStateHolder.addLog("收到远程指令: 寻找手机响铃 ($fromAddress)")
                     findPhoneManager.startRinging()
                 }
                 BleProtocol.Command.FIND_PHONE_STOP -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FIND_PHONE)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭查找设备权限，忽略指令")
+                        return@launch
+                    }
                     ServiceStateHolder.addLog("收到远程指令: 停止寻找手机 ($fromAddress)")
                     findPhoneManager.stopRinging()
                 }
@@ -1072,28 +1129,70 @@ class BleHotspotService : Service() {
         }
     }
 
-    fun sendPeerCapabilitiesToPc() {
-        if (subscribedEventDevices.isEmpty()) return
-        val hasNotifAccess = NotificationMirrorPrefs.hasNotificationAccess(this@BleHotspotService)
-        val hasHotspotCtrl = hotspotController.isHotspotControlAvailable()
-        val json = JSONObject().apply {
-            put("t", "peer_caps")
-            put("notifMirror", hasNotifAccess && NotificationMirrorPrefs.isEnabled(this@BleHotspotService))
-            put("notifAccess", hasNotifAccess)
-            put("otpSync", hasNotifAccess && NotificationMirrorPrefs.isOtpSyncEnabled(this@BleHotspotService))
-            put("hotspotControl", hasHotspotCtrl)
-            put("basicMode", !hasHotspotCtrl)
-        }.toString()
-        sendEventJsonToPc(json)
-    }
+    fun sendPeerCapabilitiesToPc(targetAddress: String? = null) {
+        val server = gattServer ?: return
+        val char = eventUpCharacteristic ?: return
+        val targets = if (targetAddress != null) {
+            subscribedEventDevices[targetAddress]?.let { listOf(targetAddress to it) } ?: emptyList()
+        } else {
+            subscribedEventDevices.entries.map { it.key to it.value }
+        }
+        if (targets.isEmpty()) return
 
-    fun sendEventJsonToPc(json: String): Boolean {
-        val server = gattServer ?: return false
-        val char = eventUpCharacteristic ?: return false
-        if (subscribedEventDevices.isEmpty()) return false
+        val hasNotifAccess = NotificationMirrorPrefs.hasNotificationAccess(this@BleHotspotService)
+        val globalNotifOn = hasNotifAccess && NotificationMirrorPrefs.isEnabled(this@BleHotspotService)
+        val globalOtpOn = hasNotifAccess && NotificationMirrorPrefs.isOtpSyncEnabled(this@BleHotspotService)
+        val globalHotspotCtrl = hotspotController.isHotspotControlAvailable()
 
         serviceScope.launch(Dispatchers.IO) {
-            for ((address, device) in subscribedEventDevices) {
+            for ((address, device) in targets) {
+                val hotspotCtrlForPc = globalHotspotCtrl &&
+                    DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.REMOTE_HOTSPOT)
+                val json = JSONObject().apply {
+                    put("t", "peer_caps")
+                    put("notifMirror", globalNotifOn && DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.NOTIF_MIRROR))
+                    put("notifAccess", hasNotifAccess)
+                    put("otpSync", globalOtpOn && DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.OTP_SYNC))
+                    put("hotspotControl", hotspotCtrlForPc)
+                    put("basicMode", !hotspotCtrlForPc)
+                    put("proxLock", DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.PROXIMITY_LOCK))
+                    put("batteryAlerts", DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.LOW_BATTERY))
+                    put("findPhone", DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.FIND_PHONE))
+                    put("webHandoff", DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.WEB_HANDOFF))
+                    put("fileTransfer", DeviceFeaturePrefs.isEnabled(this@BleHotspotService, address, DeviceFeature.FILE_TRANSFER))
+                }.toString()
+
+                val mtu = deviceMtu[address] ?: 23
+                val maxChunk = (mtu - 3).coerceIn(20, 200)
+                val chunks = frameCodec.encode(json, maxChunk)
+                for (chunk in chunks) {
+                    val ok = notifyDeviceSerialized(server, device, char, chunk)
+                    if (!ok) break
+                }
+            }
+        }
+    }
+
+    fun sendEventJsonToPc(
+        json: String,
+        requiredFeature: DeviceFeature? = null,
+        targetAddress: String? = null
+    ): Boolean {
+        val server = gattServer ?: return false
+        val char = eventUpCharacteristic ?: return false
+        val targets = if (targetAddress != null) {
+            subscribedEventDevices[targetAddress]?.let { listOf(targetAddress to it) } ?: emptyList()
+        } else {
+            subscribedEventDevices.entries
+                .filter { (addr, _) ->
+                    requiredFeature == null || DeviceFeaturePrefs.isEnabled(this@BleHotspotService, addr, requiredFeature)
+                }
+                .map { it.key to it.value }
+        }
+        if (targets.isEmpty()) return false
+
+        serviceScope.launch(Dispatchers.IO) {
+            for ((address, device) in targets) {
                 val mtu = deviceMtu[address] ?: 23
                 val maxChunk = (mtu - 3).coerceIn(20, 200)
                 val chunks = frameCodec.encode(json, maxChunk)
@@ -1136,6 +1235,13 @@ class BleHotspotService : Service() {
                 try {
                     while (outgoingFileQueue.isNotEmpty()) {
                         val uri = outgoingFileQueue.removeFirst()
+                        val eligibleTargets = subscribedEventDevices.keys.filter {
+                            DeviceFeaturePrefs.isEnabled(this@BleHotspotService, it, DeviceFeature.FILE_TRANSFER)
+                        }
+                        if (eligibleTargets.isEmpty()) {
+                            ServiceStateHolder.addLog("当前已连接电脑均已关闭文件快传，跳过发送")
+                            continue
+                        }
                         val transfer = fileTransferManager.startOutgoingFile(uri)
                         if (transfer == null) {
                             ServiceStateHolder.addLog("启动文件快传服务失败")
@@ -1146,9 +1252,11 @@ class BleHotspotService : Service() {
 
                         val ack = CompletableDeferred<Unit>()
                         pendingOutgoingAck = ack
-                        sendEventJsonToPc(transfer.toJson())
+                        pendingOutgoingRemainingAcks.set(eligibleTargets.size)
+                        sendEventJsonToPc(transfer.toJson(), requiredFeature = DeviceFeature.FILE_TRANSFER)
 
                         withTimeoutOrNull(125_000L) { ack.await() }
+                        pendingOutgoingRemainingAcks.set(0)
                         if (pendingOutgoingAck === ack) {
                             pendingOutgoingAck = null
                         }
@@ -1167,6 +1275,10 @@ class BleHotspotService : Service() {
             val obj = runCatching { JSONObject(jsonStr) }.getOrNull() ?: return@launch
             when (obj.optString("t")) {
                 "clip" -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.WEB_HANDOFF)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭网页接力，忽略剪贴板推送")
+                        return@launch
+                    }
                     val text = obj.optString("text")
                     val open = obj.optBoolean("open", false)
                     if (text.isNotBlank()) {
@@ -1180,6 +1292,10 @@ class BleHotspotService : Service() {
                     }
                 }
                 "notif_dismiss" -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.NOTIF_MIRROR)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭通知镜像，忽略清除通知指令")
+                        return@launch
+                    }
                     val key = obj.optString("key")
                     if (key.isNotBlank()) {
                         val ok = AirTetherNotificationListener.cancelNotificationByKey(key)
@@ -1187,13 +1303,27 @@ class BleHotspotService : Service() {
                     }
                 }
                 "xfer_done" -> {
-                    val hasMore = outgoingFileQueue.isNotEmpty()
-                    fileTransferManager.onTransferCompletedByPc(hasMoreQueued = hasMore)
-                    pendingOutgoingAck?.complete(Unit)
-                    phoneStateMonitor.refreshSnapshot()
-                    notifyAllSubscribed(phoneStateMonitor.status.value)
+                    val remaining = pendingOutgoingRemainingAcks.decrementAndGet()
+                    if (remaining <= 0) {
+                        pendingOutgoingRemainingAcks.set(0)
+                        val hasMore = outgoingFileQueue.isNotEmpty()
+                        fileTransferManager.onTransferCompletedByPc(hasMoreQueued = hasMore)
+                        pendingOutgoingAck?.complete(Unit)
+                        phoneStateMonitor.refreshSnapshot()
+                        notifyAllSubscribed(phoneStateMonitor.status.value)
+                    }
                 }
                 "xfer_pull_start" -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FILE_TRANSFER)) {
+                        ServiceStateHolder.addLog("已对该电脑 ($fromAddress) 关闭文件快传，已拒绝接收")
+                        val rejectAck = JSONObject().apply {
+                            put("t", "xfer_done")
+                            put("ok", false)
+                            put("msg", "手机已对该电脑关闭文件快传")
+                        }.toString()
+                        sendEventJsonToPc(rejectAck, targetAddress = fromAddress)
+                        return@launch
+                    }
                     val ip = obj.optString("ip")
                     val port = obj.optInt("port", 0)
                     val token = obj.optString("token")
@@ -1209,7 +1339,7 @@ class BleHotspotService : Service() {
                             put("ok", ok)
                             put("msg", info)
                         }.toString()
-                        sendEventJsonToPc(ack)
+                        sendEventJsonToPc(ack, targetAddress = fromAddress)
                     }
                 }
             }
@@ -1248,7 +1378,7 @@ class BleHotspotService : Service() {
             put("t", "find_state")
             put("ringing", ringing)
         }.toString()
-        sendEventJsonToPc(stateJson)
+        sendEventJsonToPc(stateJson, requiredFeature = DeviceFeature.FIND_PHONE)
     }
 
     private fun postClipboardNotification(text: String, isUrl: Boolean) {

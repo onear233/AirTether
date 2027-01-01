@@ -41,6 +41,9 @@ import androidx.lifecycle.lifecycleScope
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.bthotspot.android.ble.BleHotspotService
+import com.bthotspot.android.ble.ConnectedPcDevice
+import com.bthotspot.android.ble.DeviceFeature
+import com.bthotspot.android.ble.DeviceFeaturePrefs
 import com.bthotspot.android.ble.ServiceStateHolder
 import com.bthotspot.android.ble.TransferUiState
 import com.bthotspot.android.databinding.ActivityMainBinding
@@ -90,10 +93,19 @@ class MainActivity : AppCompatActivity() {
     private var latestTransferState = TransferUiState()
     private var latestHotspotEnabled = false
     private var latestHotspotTransitioning = false
-    private var latestConnectedNames: List<String> = emptyList()
+    private var latestConnectedDevices: List<ConnectedPcDevice> = emptyList()
+    private val expandedDeviceAddresses = mutableSetOf<String>()
     private var isLoadingWhitelist = false
     private var isUpdatingFeatureSwitch = false
     private var currentTabId = R.id.nav_home
+
+    // Active Remote Hotspot BottomSheet references
+    private var activeRemoteHotspotDialog: BottomSheetDialog? = null
+    private var activeRemoteHotspotSubtitle: TextView? = null
+    private var activeRemoteHotspotPill: TextView? = null
+    private var activeRemoteModeStatus: TextView? = null
+    private var activeRemoteSsidInfo: TextView? = null
+    private var activeRemoteToggleModeGroup: com.google.android.material.button.MaterialButtonToggleGroup? = null
 
     // Active Diagnostics BottomSheet references
     private var activeDiagDialog: BottomSheetDialog? = null
@@ -206,8 +218,9 @@ class MainActivity : AppCompatActivity() {
         }
         observeState()
         updateAuthAndModeUi()
+        updateDiagnosticsRowVisibility()
         updateFeatureRowSummaries()
-        updateConnectedDevicesUi(ServiceStateHolder.connectedDeviceNames.value)
+        updateConnectedDevicesUi(ServiceStateHolder.connectedDevices.value)
         checkPrivilegesAndSsid()
         handleIncomingShareIntent(intent)
     }
@@ -225,7 +238,8 @@ class MainActivity : AppCompatActivity() {
         updateFeatureRowSummaries()
         activeFeatureRefresh?.invoke()
         updateAuthAndModeUi()
-        syncSettingsModeSelection()
+        updateDiagnosticsRowVisibility()
+        syncRemoteHotspotModeSelection()
         localMonitor?.refreshSnapshot()
         BleHotspotService.refreshStatusNow()
     }
@@ -285,6 +299,7 @@ class MainActivity : AppCompatActivity() {
         }
         activeDiagDialog?.dismiss()
         activeFeatureDialog?.dismiss()
+        activeRemoteHotspotDialog?.dismiss()
         super.onDestroy()
     }
 
@@ -343,16 +358,23 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun syncSettingsModeSelection() {
+    private fun syncRemoteHotspotModeSelection() {
+        val group = activeRemoteToggleModeGroup ?: return
         val btnId = when (hotspotController.mode) {
-            HotspotMode.AUTO -> R.id.btnModeAuto
-            HotspotMode.SHIZUKU -> R.id.btnModeShizuku
-            HotspotMode.ROOT -> R.id.btnModeRoot
-            HotspotMode.BASIC -> R.id.btnModeBasic
+            HotspotMode.AUTO -> R.id.btnRemoteModeAuto
+            HotspotMode.SHIZUKU -> R.id.btnRemoteModeShizuku
+            HotspotMode.ROOT -> R.id.btnRemoteModeRoot
+            HotspotMode.BASIC -> R.id.btnRemoteModeBasic
         }
-        if (binding.tabSettings.toggleModeGroup.checkedButtonId != btnId) {
-            binding.tabSettings.toggleModeGroup.check(btnId)
+        if (group.checkedButtonId != btnId) {
+            group.check(btnId)
         }
+    }
+
+    private fun updateDiagnosticsRowVisibility() {
+        val visibility = if (isDeveloperModeEnabled()) View.VISIBLE else View.GONE
+        binding.tabSettings.rowSettingsDiagnostics.visibility = visibility
+        binding.tabSettings.dividerSettingsDiagnostics.visibility = visibility
     }
 
     private fun setupUi() {
@@ -374,7 +396,8 @@ class MainActivity : AppCompatActivity() {
             binding.bottomNav.selectedItemId = R.id.nav_devices
         }
 
-        // 7 Independent Feature Hub entries on Dashboard
+        // 8 Independent Feature Hub entries on Dashboard
+        dash.rowFeatRemoteHotspot.setOnClickListener { showRemoteHotspotSheet() }
         dash.rowFeatNotifMirror.setOnClickListener { showFeatureDetailSheet(FeatureKey.NOTIF_MIRROR) }
         dash.rowFeatOtp.setOnClickListener { showFeatureDetailSheet(FeatureKey.OTP_SYNC) }
         dash.rowFeatProxLock.setOnClickListener { showFeatureDetailSheet(FeatureKey.PROXIMITY_LOCK) }
@@ -382,25 +405,6 @@ class MainActivity : AppCompatActivity() {
         dash.rowFeatWebHandoff.setOnClickListener { showFeatureDetailSheet(FeatureKey.WEB_HANDOFF) }
         dash.rowFeatLowBattery.setOnClickListener { showFeatureDetailSheet(FeatureKey.LOW_BATTERY) }
         dash.rowFeatFileTransfer.setOnClickListener { showFeatureDetailSheet(FeatureKey.FILE_TRANSFER) }
-
-        syncSettingsModeSelection()
-        settingsUi.toggleModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
-            if (!isChecked) return@addOnButtonCheckedListener
-            val mode = when (checkedId) {
-                R.id.btnModeRoot -> HotspotMode.ROOT
-                R.id.btnModeShizuku -> HotspotMode.SHIZUKU
-                R.id.btnModeBasic -> HotspotMode.BASIC
-                else -> HotspotMode.AUTO
-            }
-            if (hotspotController.mode != mode) {
-                hotspotController.mode = mode
-                ServiceStateHolder.addLog("控制模式切换为: ${mode.displayName}")
-                updateAuthAndModeUi()
-                updateConnectedDevicesUi(latestConnectedNames)
-                localMonitor?.refreshSnapshot()
-                BleHotspotService.refreshStatusNow()
-            }
-        }
 
         dash.btnRequestPerms.setOnClickListener { requestRuntimePermissions() }
         dash.btnFixBatteryOpt.setOnClickListener { openBatteryOptimizationSettings() }
@@ -442,23 +446,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        settingsUi.etManualSsid.setText(hotspotController.manualSsid)
-        updateSsidInfoText()
-
-        settingsUi.btnRefreshSsid.setOnClickListener {
-            triggerAutoSsidRefresh(silent = false)
-        }
-
-        settingsUi.btnSaveManualSsid.setOnClickListener {
-            val input = settingsUi.etManualSsid.text?.toString()?.trim() ?: ""
-            hotspotController.manualSsid = input
-            localMonitor?.refreshSnapshot()
-            updateSsidInfoText()
-            val msg = if (input.isBlank()) "已清除手动 SSID，将使用自动读取值" else "已保存热点 SSID: $input"
-            ServiceStateHolder.addLog(msg)
-            showAnchoredSnackbar(msg)
-        }
-
         val versionText = "v${getAppVersionName()}"
         binding.tvTopVersionBadge.text = versionText
         settingsUi.tvSettingsAboutVersion.text = versionText
@@ -470,14 +457,57 @@ class MainActivity : AppCompatActivity() {
         settingsUi.rowSettingsAbout.setOnClickListener {
             showAboutBottomSheet()
         }
+
+        updateDiagnosticsRowVisibility()
     }
 
     private fun updateFeatureRowSummaries() {
         val dash = binding.tabDashboard
+        val st = latestStatus
         val hasNotifAccess = NotificationMirrorPrefs.hasNotificationAccess(this)
         val notifOn = hasNotifAccess && NotificationMirrorPrefs.isEnabled(this)
         val otpOn = hasNotifAccess && NotificationMirrorPrefs.isOtpSyncEnabled(this)
         val whitelistCount = NotificationMirrorPrefs.getWhitelist(this).size
+
+        val hsStateLabel = when {
+            st.isTransitioning -> "切换中"
+            st.hotspotEnabled -> "已开启"
+            else -> "已关闭"
+        }
+        val hsSsidLabel = hotspotController.manualSsid.ifBlank { hotspotController.cachedAutoSsid }
+            .ifBlank { st.ssid }
+        val hsModeLabel = hotspotController.mode.displayName
+        dash.tvFeatHotspotStatus.text = if (hsSsidLabel.isNotBlank()) {
+            "$hsStateLabel · $hsSsidLabel · $hsModeLabel"
+        } else {
+            "$hsStateLabel · $hsModeLabel"
+        }
+
+        // Also keep active Remote Hotspot sheet header synced
+        activeRemoteHotspotPill?.let { pill ->
+            when {
+                st.isTransitioning -> {
+                    pill.text = "切换中"
+                    pill.setBackgroundResource(R.drawable.bg_pill_amber)
+                    pill.setTextColor(ContextCompat.getColor(this, R.color.status_amber))
+                }
+                st.hotspotEnabled -> {
+                    pill.text = "已开启"
+                    pill.setBackgroundResource(R.drawable.bg_pill_green)
+                    pill.setTextColor(ContextCompat.getColor(this, R.color.status_green))
+                }
+                else -> {
+                    pill.text = "已关闭"
+                    pill.setBackgroundResource(R.drawable.bg_pill_neutral)
+                    pill.setTextColor(ContextCompat.getColor(this, R.color.status_neutral))
+                }
+            }
+        }
+        activeRemoteHotspotSubtitle?.text = if (hsSsidLabel.isNotBlank()) {
+            "当前热点: $hsSsidLabel · 模式: $hsModeLabel"
+        } else {
+            "管理热点引擎控制方式与 SSID 标识"
+        }
 
         dash.tvFeatNotifStatus.text = when {
             !hasNotifAccess -> "未授予通知使用权 · 点击开启"
@@ -509,7 +539,6 @@ class MainActivity : AppCompatActivity() {
             "一键推送剪贴板与网页链接"
         }
 
-        val st = latestStatus
         dash.tvFeatBatteryStatus.text = if (st.batteryPercent >= 0) {
             val chargeLabel = if (st.isCharging) " · 充电中" else ""
             "当前 ${st.batteryPercent}%$chargeLabel · 电脑端可配提醒阈值"
@@ -523,6 +552,85 @@ class MainActivity : AppCompatActivity() {
         } else {
             "无网高速互传 · 支持系统分享菜单"
         }
+    }
+
+    private fun showRemoteHotspotSheet() {
+        activeRemoteHotspotDialog?.dismiss()
+        val sheetDialog = BottomSheetDialog(this)
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_remote_hotspot_sheet, null)
+        sheetDialog.setContentView(view)
+
+        val tvSubtitle = view.findViewById<TextView>(R.id.tvRemoteHotspotSubtitle)
+        val tvPill = view.findViewById<TextView>(R.id.tvRemoteHotspotPill)
+        val tvModeStatus = view.findViewById<TextView>(R.id.tvRemoteModeStatus)
+        val toggleGroup = view.findViewById<com.google.android.material.button.MaterialButtonToggleGroup>(R.id.toggleRemoteModeGroup)
+        val btnRefreshSsid = view.findViewById<MaterialButton>(R.id.btnRemoteRefreshSsid)
+        val tvAutoSsidInfo = view.findViewById<TextView>(R.id.tvRemoteAutoSsidInfo)
+        val etManualSsid = view.findViewById<com.google.android.material.textfield.TextInputEditText>(R.id.etRemoteManualSsid)
+        val btnSaveManualSsid = view.findViewById<MaterialButton>(R.id.btnRemoteSaveManualSsid)
+        val btnClose = view.findViewById<MaterialButton>(R.id.btnRemoteHotspotClose)
+
+        activeRemoteHotspotDialog = sheetDialog
+        activeRemoteHotspotSubtitle = tvSubtitle
+        activeRemoteHotspotPill = tvPill
+        activeRemoteModeStatus = tvModeStatus
+        activeRemoteSsidInfo = tvAutoSsidInfo
+        activeRemoteToggleModeGroup = toggleGroup
+
+        syncRemoteHotspotModeSelection()
+        etManualSsid.setText(hotspotController.manualSsid)
+        updateSsidInfoText()
+        updateAuthAndModeUi()
+        updateFeatureRowSummaries()
+
+        toggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val mode = when (checkedId) {
+                R.id.btnRemoteModeRoot -> HotspotMode.ROOT
+                R.id.btnRemoteModeShizuku -> HotspotMode.SHIZUKU
+                R.id.btnRemoteModeBasic -> HotspotMode.BASIC
+                else -> HotspotMode.AUTO
+            }
+            if (hotspotController.mode != mode) {
+                hotspotController.mode = mode
+                ServiceStateHolder.addLog("控制模式切换为: ${mode.displayName}")
+                updateAuthAndModeUi()
+                updateFeatureRowSummaries()
+                localMonitor?.refreshSnapshot()
+                BleHotspotService.refreshStatusNow()
+            }
+        }
+
+        btnRefreshSsid.setOnClickListener {
+            triggerAutoSsidRefresh(silent = false)
+        }
+
+        btnSaveManualSsid.setOnClickListener {
+            val input = etManualSsid.text?.toString()?.trim() ?: ""
+            hotspotController.manualSsid = input
+            localMonitor?.refreshSnapshot()
+            updateSsidInfoText()
+            updateFeatureRowSummaries()
+            val msg = if (input.isBlank()) "已清除手动 SSID，将使用自动读取值" else "已保存热点 SSID: $input"
+            ServiceStateHolder.addLog(msg)
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+
+        btnClose.setOnClickListener { sheetDialog.dismiss() }
+        sheetDialog.setOnDismissListener {
+            if (activeRemoteHotspotDialog === sheetDialog) {
+                activeRemoteHotspotDialog = null
+                activeRemoteHotspotSubtitle = null
+                activeRemoteHotspotPill = null
+                activeRemoteModeStatus = null
+                activeRemoteSsidInfo = null
+                activeRemoteToggleModeGroup = null
+            }
+        }
+
+        sheetDialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheetDialog.behavior.skipCollapsed = true
+        sheetDialog.show()
     }
 
     private fun showFeatureDetailSheet(key: FeatureKey) {
@@ -833,8 +941,8 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName ?: "1.3.0"
-        }.getOrDefault("1.3.0")
+            info.versionName ?: "1.3.1"
+        }.getOrDefault("1.3.1")
     }
 
     private fun renderTelemetryIntoDiagnostics(st: BleProtocol.HotspotStatus) {
@@ -940,7 +1048,9 @@ class MainActivity : AppCompatActivity() {
         btnDisableDev.setOnClickListener {
             setDeveloperModeEnabled(false)
             cardDevMode.visibility = View.GONE
+            updateDiagnosticsRowVisibility()
             Toast.makeText(this, "已关闭开发者模式", Toast.LENGTH_SHORT).show()
+            sheetDialog.dismiss()
         }
 
         fun ensureConnectedForDev(): Boolean {
@@ -1119,6 +1229,7 @@ class MainActivity : AppCompatActivity() {
             if (iconTapCount >= 5) {
                 iconTapCount = 0
                 setDeveloperModeEnabled(true)
+                updateDiagnosticsRowVisibility()
                 ServiceStateHolder.addLog("已开启开发者模式")
                 Toast.makeText(this, "已开启开发者模式！请前往 设置 → 诊断 查看调试功能", Toast.LENGTH_LONG).show()
             } else if (iconTapCount >= 2) {
@@ -1399,7 +1510,7 @@ class MainActivity : AppCompatActivity() {
     private fun updateSsidInfoText() {
         val auto = hotspotController.cachedAutoSsid
         val manual = hotspotController.manualSsid
-        binding.tabSettings.tvAutoSsidInfo.text = when {
+        activeRemoteSsidInfo?.text = when {
             manual.isNotBlank() && auto.isNotBlank() ->
                 "当前生效: $manual (手动指定) · 系统读取: $auto"
             manual.isNotBlank() ->
@@ -1507,9 +1618,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateConnectedDevicesUi(names: List<String>) {
-        latestConnectedNames = names
-        val count = names.size
+    private fun applyFeatureTileVisual(tileView: View, feature: DeviceFeature, enabled: Boolean) {
+        val iconBg = tileView.findViewById<FrameLayout>(R.id.tileIconBg)
+        val ivIcon = tileView.findViewById<ImageView>(R.id.ivTileIcon)
+        val tvLabel = tileView.findViewById<TextView>(R.id.tvTileLabel)
+
+        ivIcon.setImageResource(feature.iconRes)
+        tvLabel.text = feature.label
+
+        if (enabled) {
+            iconBg.setBackgroundResource(feature.circleBgRes)
+            iconBg.alpha = 1f
+            val tint = feature.iconTintRes?.let { ColorStateList.valueOf(ContextCompat.getColor(this, it)) }
+            ImageViewCompat.setImageTintList(ivIcon, tint)
+            ivIcon.alpha = 1f
+            tvLabel.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
+            tvLabel.setTypeface(null, android.graphics.Typeface.BOLD)
+            tvLabel.alpha = 1f
+        } else {
+            iconBg.setBackgroundResource(R.drawable.bg_circle_neutral)
+            iconBg.alpha = 0.65f
+            ImageViewCompat.setImageTintList(
+                ivIcon,
+                ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_neutral))
+            )
+            ivIcon.alpha = 0.65f
+            tvLabel.setTextColor(ContextCompat.getColor(this, R.color.text_secondary))
+            tvLabel.setTypeface(null, android.graphics.Typeface.NORMAL)
+            tvLabel.alpha = 0.6f
+        }
+    }
+
+    private fun updateConnectedDevicesUi(devices: List<ConnectedPcDevice>) {
+        latestConnectedDevices = devices
+        val count = devices.size
+        val activeAddrs = devices.mapTo(mutableSetOf()) { it.address }
+        expandedDeviceAddresses.retainAll(activeAddrs)
+
         val dash = binding.tabDashboard
         val dev = binding.tabDevices
         val green = ContextCompat.getColor(this, R.color.status_green)
@@ -1517,7 +1662,7 @@ class MainActivity : AppCompatActivity() {
 
         // Dashboard top connected device card (above BLE Engine card)
         if (count > 0) {
-            dash.tvDashDeviceName.text = if (count == 1) names[0] else "${names[0]} 等 $count 台设备"
+            dash.tvDashDeviceName.text = if (count == 1) devices[0].name else "${devices[0].name} 等 $count 台设备"
             dash.tvDashDeviceSub.text = "正在协同 · 点击管理多设备"
             dash.tvDashDeviceBadge.text = "已连接"
             dash.tvDashDeviceBadge.setBackgroundResource(R.drawable.bg_pill_green)
@@ -1541,87 +1686,77 @@ class MainActivity : AppCompatActivity() {
         if (count > 0) {
             dev.tvDevicesCountPill.setBackgroundResource(R.drawable.bg_pill_green)
             dev.tvDevicesCountPill.setTextColor(green)
-            dev.tvDevicesSummary.text = "当前已有 $count 台电脑正在协同连接"
-
-            dev.tvPrimaryDeviceName.text = names[0]
-            dev.tvPrimaryDeviceSub.text = "BLE GATT 已连接 · 协同通道就绪"
-            dev.tvPrimaryDevicePill.text = "在线"
-            dev.tvPrimaryDevicePill.setBackgroundResource(R.drawable.bg_pill_green)
-            dev.tvPrimaryDevicePill.setTextColor(green)
-            dev.primaryDeviceIconBg.setBackgroundResource(R.drawable.bg_circle_green)
-            ImageViewCompat.setImageTintList(dev.ivPrimaryDeviceIcon, ColorStateList.valueOf(green))
-            dev.cardDevicePrimary.strokeColor = ContextCompat.getColor(this, R.color.hero_card_stroke_connected)
-            dev.layoutPrimaryDeviceChips.visibility = View.VISIBLE
-            dev.tvPrimaryDeviceModeChip.text = if (hotspotController.isHotspotControlAvailable()) "完整协同" else "基础模式"
+            dev.tvDevicesSummary.text = "当前已有 $count 台电脑正在协同连接 · 点击设备可单独配置功能"
+            dev.cardDevicesEmpty.visibility = View.GONE
         } else {
             dev.tvDevicesCountPill.setBackgroundResource(R.drawable.bg_pill_neutral)
             dev.tvDevicesCountPill.setTextColor(neutral)
             dev.tvDevicesSummary.text = "当前暂无已连接的电脑设备"
-
-            dev.tvPrimaryDeviceName.text = "等待电脑连接"
-            dev.tvPrimaryDeviceSub.text = "请在 Windows 端 AirTether 点击连接此手机"
-            dev.tvPrimaryDevicePill.text = "离线"
-            dev.tvPrimaryDevicePill.setBackgroundResource(R.drawable.bg_pill_neutral)
-            dev.tvPrimaryDevicePill.setTextColor(neutral)
-            dev.primaryDeviceIconBg.setBackgroundResource(R.drawable.bg_circle_neutral)
-            ImageViewCompat.setImageTintList(dev.ivPrimaryDeviceIcon, ColorStateList.valueOf(neutral))
-            dev.cardDevicePrimary.strokeColor = ContextCompat.getColor(this, R.color.card_stroke)
-            dev.layoutPrimaryDeviceChips.visibility = View.GONE
+            dev.cardDevicesEmpty.visibility = View.VISIBLE
         }
 
-        // Render additional connected devices cleanly if >1
-        dev.layoutExtraConnectedDevices.removeAllViews()
-        if (count > 1) {
-            val density = resources.displayMetrics.density
-            val pad = (16 * density).roundToInt()
-            val gap = (10 * density).roundToInt()
-            for (i in 1 until count) {
-                val card = MaterialCardView(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { bottomMargin = gap }
-                    radius = 20f * density
-                    cardElevation = 0f
-                    setCardBackgroundColor(ContextCompat.getColor(this@MainActivity, R.color.card_bg))
-                    strokeColor = ContextCompat.getColor(this@MainActivity, R.color.hero_card_stroke_connected)
-                    strokeWidth = (1f * density).roundToInt()
-                }
-                val row = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = android.view.Gravity.CENTER_VERTICAL
-                    setPadding(pad, pad, pad, pad)
-                }
-                val textCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-                }
-                val title = TextView(this).apply {
-                    text = names[i]
-                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_primary))
-                    textSize = 15.5f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                }
-                val sub = TextView(this).apply {
-                    text = "BLE GATT 已连接"
-                    setTextColor(ContextCompat.getColor(this@MainActivity, R.color.text_secondary))
-                    textSize = 12f
-                }
-                val pill = TextView(this).apply {
-                    text = "在线"
-                    textSize = 11.5f
-                    setTypeface(null, android.graphics.Typeface.BOLD)
-                    setTextColor(green)
-                    setBackgroundResource(R.drawable.bg_pill_green)
-                    setPadding((10 * density).roundToInt(), (4 * density).roundToInt(), (10 * density).roundToInt(), (4 * density).roundToInt())
-                }
-                textCol.addView(title)
-                textCol.addView(sub)
-                row.addView(textCol)
-                row.addView(pill)
-                card.addView(row)
-                dev.layoutExtraConnectedDevices.addView(card)
+        val inflater = LayoutInflater.from(this)
+        dev.layoutConnectedDevicesList.removeAllViews()
+        val totalFeatures = DeviceFeature.entries.size
+
+        for (pc in devices) {
+            val card = inflater.inflate(R.layout.item_connected_device_card, dev.layoutConnectedDevicesList, false)
+            val rowHeader = card.findViewById<View>(R.id.rowDeviceHeader)
+            val tvName = card.findViewById<TextView>(R.id.tvDeviceName)
+            val tvSub = card.findViewById<TextView>(R.id.tvDeviceSub)
+            val ivChevron = card.findViewById<ImageView>(R.id.ivDeviceExpandChevron)
+            val panel = card.findViewById<View>(R.id.layoutDeviceFeaturesPanel)
+            val rowTop = card.findViewById<LinearLayout>(R.id.rowFeaturesTop)
+            val rowBottom = card.findViewById<LinearLayout>(R.id.rowFeaturesBottom)
+
+            tvName.text = pc.name
+            var isExpanded = expandedDeviceAddresses.contains(pc.address)
+
+            fun refreshDeviceSub() {
+                val enabledCount = DeviceFeaturePrefs.enabledCount(this, pc.address)
+                val hint = if (isExpanded) "点击收起配置" else "点击展开配置"
+                tvSub.text = "已开启 $enabledCount/$totalFeatures 项功能 · $hint"
             }
+
+            refreshDeviceSub()
+            panel.visibility = if (isExpanded) View.VISIBLE else View.GONE
+            ivChevron.rotation = if (isExpanded) 270f else 90f
+
+            // Populate Android 10 Quick Settings 4x2 feature tiles
+            DeviceFeature.entries.forEachIndexed { idx, feature ->
+                val parentRow = if (idx < 4) rowTop else rowBottom
+                val tile = inflater.inflate(R.layout.item_device_feature_tile, parentRow, false)
+                val initialEnabled = DeviceFeaturePrefs.isEnabled(this, pc.address, feature)
+                applyFeatureTileVisual(tile, feature, initialEnabled)
+
+                tile.setOnClickListener {
+                    val nextEnabled = DeviceFeaturePrefs.toggle(this, pc.address, feature)
+                    applyFeatureTileVisual(tile, feature, nextEnabled)
+                    tile.animate().scaleX(0.9f).scaleY(0.9f).setDuration(70L).withEndAction {
+                        tile.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                    }.start()
+                    refreshDeviceSub()
+                    BleHotspotService.syncDeviceFeatures(pc.address)
+                    val action = if (nextEnabled) "开启" else "关闭"
+                    ServiceStateHolder.addLog("已为 ${pc.name} ${action}「${feature.label}」")
+                }
+
+                parentRow.addView(tile)
+            }
+
+            rowHeader.setOnClickListener {
+                isExpanded = !isExpanded
+                if (isExpanded) {
+                    expandedDeviceAddresses.add(pc.address)
+                } else {
+                    expandedDeviceAddresses.remove(pc.address)
+                }
+                panel.visibility = if (isExpanded) View.VISIBLE else View.GONE
+                ivChevron.animate().rotation(if (isExpanded) 270f else 90f).setDuration(160L).start()
+                refreshDeviceSub()
+            }
+
+            dev.layoutConnectedDevicesList.addView(card)
         }
     }
 
@@ -1637,8 +1772,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         lifecycleScope.launch {
-            ServiceStateHolder.connectedDeviceNames.collect { names ->
-                updateConnectedDevicesUi(names)
+            ServiceStateHolder.connectedDevices.collect { devices ->
+                updateConnectedDevicesUi(devices)
                 updateFeatureRowSummaries()
                 activeFeatureRefresh?.invoke()
             }
@@ -1833,7 +1968,7 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             rootAvailable = hotspotController.isRootAvailable()
             updateAuthAndModeUi()
-            updateConnectedDevicesUi(latestConnectedNames)
+            updateConnectedDevicesUi(latestConnectedDevices)
             localMonitor?.refreshSnapshot()
             BleHotspotService.refreshStatusNow()
             triggerAutoSsidRefresh(silent = true)
@@ -1912,9 +2047,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val color = ContextCompat.getColor(this, statusColorRes)
-        settingsUi.tvSettingsModeStatus.text = statusText
-        settingsUi.tvSettingsModeStatus.setTextColor(color)
-        settingsUi.tvSettingsModeStatus.setBackgroundResource(pillBgRes)
+        activeRemoteModeStatus?.let { v ->
+            v.text = statusText
+            v.setTextColor(color)
+            v.setBackgroundResource(pillBgRes)
+        }
         settingsUi.tvPrivilegeStateDetail.text = privDetailText
         settingsUi.btnSettingsCheckShizuku.text = if (shizukuRunning && !shizukuGranted) "授权 Shizuku" else "刷新状态"
 

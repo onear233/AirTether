@@ -3,16 +3,21 @@ using AirTether.Models;
 namespace AirTether.Services;
 
 /// <summary>
-/// Tracks phone battery level &amp; charging state to fire one-shot Windows native notifications
-/// on low battery and full charge (100%).
+/// Tracks phone battery level &amp; charging state per connected device to fire one-shot
+/// Windows native notifications on low battery and full charge (100%).
 /// </summary>
 public sealed class BatteryAlertService
 {
+    private sealed class DeviceBatteryState
+    {
+        public bool LowAlertSent;
+        public bool FullAlertSent;
+        public bool PeerAlertsEnabled = true;
+    }
+
     private readonly AppSettings _settings;
     private readonly IncomingCallNotifier _notifier;
-
-    private bool _lowAlertSent;
-    private bool _fullAlertSent;
+    private readonly Dictionary<ulong, DeviceBatteryState> _states = new();
 
     public BatteryAlertService(AppSettings settings, IncomingCallNotifier notifier)
     {
@@ -22,20 +27,53 @@ public sealed class BatteryAlertService
 
     public void Reset()
     {
-        _lowAlertSent = false;
-        _fullAlertSent = false;
+        foreach (var st in _states.Values)
+        {
+            st.LowAlertSent = false;
+            st.FullAlertSent = false;
+        }
+    }
+
+    public void ResetDevice(ulong address)
+    {
+        _states.Remove(address);
+    }
+
+    public void SetDeviceEnabled(ulong address, bool enabled)
+    {
+        if (!_states.TryGetValue(address, out var st))
+        {
+            st = new DeviceBatteryState();
+            _states[address] = st;
+        }
+        st.PeerAlertsEnabled = enabled;
+        if (!enabled)
+        {
+            st.LowAlertSent = false;
+            st.FullAlertSent = false;
+        }
     }
 
     public void HandleStatus(BleConnectionState connectionState, HotspotStatus status, string deviceName)
     {
-        if (!_settings.EnableBatteryAlerts || connectionState != BleConnectionState.Connected)
+        if (connectionState != BleConnectionState.Connected)
         {
-            if (connectionState != BleConnectionState.Connected)
-            {
-                Reset();
-            }
+            Reset();
             return;
         }
+        HandleDeviceStatus(0, status, deviceName);
+    }
+
+    public void HandleDeviceStatus(ulong address, HotspotStatus status, string deviceName)
+    {
+        if (!_settings.EnableBatteryAlerts) return;
+
+        if (!_states.TryGetValue(address, out var st))
+        {
+            st = new DeviceBatteryState();
+            _states[address] = st;
+        }
+        if (!st.PeerAlertsEnabled) return;
 
         int pct = status.BatteryPercent;
         if (pct < 0 || pct > 100) return;
@@ -44,9 +82,9 @@ public sealed class BatteryAlertService
 
         if (!status.IsCharging && pct <= lowThreshold)
         {
-            if (!_lowAlertSent)
+            if (!st.LowAlertSent)
             {
-                _lowAlertSent = true;
+                st.LowAlertSent = true;
                 _notifier.ShowBatteryAlert(
                     $"手机电量低 ({pct}%)",
                     "请及时为手机充电，避免连接中断",
@@ -55,14 +93,14 @@ public sealed class BatteryAlertService
         }
         else if (status.IsCharging || pct >= lowThreshold + 5)
         {
-            _lowAlertSent = false;
+            st.LowAlertSent = false;
         }
 
         if (status.IsCharging && pct >= 100)
         {
-            if (!_fullAlertSent)
+            if (!st.FullAlertSent)
             {
-                _fullAlertSent = true;
+                st.FullAlertSent = true;
                 _notifier.ShowBatteryAlert(
                     "手机已充满电 (100%)",
                     "可以拔下充电器以保护电池健康",
@@ -71,7 +109,7 @@ public sealed class BatteryAlertService
         }
         else if (!status.IsCharging || pct <= 97)
         {
-            _fullAlertSent = false;
+            st.FullAlertSent = false;
         }
     }
 }

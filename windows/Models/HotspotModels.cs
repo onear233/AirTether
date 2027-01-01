@@ -323,4 +323,6 @@ public sealed record PeerCapabilities(
     bool Known = false,
     bool NotificationMirrorEnabled = true,
     bool NotificationAccessGranted = true,
-    bool OtpSyncEnabled = true);
+    bool OtpSyncEnabled = true,
+    bool ProximityLockEnabled = true,
+    bool BatteryAlertsEnabled = true);

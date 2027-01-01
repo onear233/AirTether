@@ -22,29 +22,48 @@ public sealed class BleHotspotClient : IDisposable
 
     private static readonly int[] AutoReconnectBackoffMs = [3000, 5000, 10000, 30000];
 
+    private sealed class PhoneConnectionSession
+    {
+        public required ulong Address { get; init; }
+        public string DisplayName { get; set; } = "";
+        public BluetoothLEDevice? Device { get; set; }
+        public GattSession? GattSession { get; set; }
+        public GattDeviceService? Service { get; set; }
+        public GattCharacteristic? StatusChar { get; set; }
+        public GattCharacteristic? CommandChar { get; set; }
+        public GattCharacteristic? CallChar { get; set; }
+        public GattCharacteristic? EventUpChar { get; set; }
+        public GattCharacteristic? EventDownChar { get; set; }
+        public BleFrameCodec FrameCodec { get; } = new();
+        public SemaphoreSlim EventWriteLock { get; } = new(1, 1);
+        public CancellationTokenSource? PollCts { get; set; }
+        public DateTime LastStatusActivityUtc { get; set; } = DateTime.UtcNow;
+        public HotspotStatus Status { get; set; } = new();
+        public CallInfo Call { get; set; } = new();
+        public int DisconnectHandling;
+        public volatile bool Closed;
+        public Windows.Foundation.TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs>? StatusHandler;
+        public Windows.Foundation.TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs>? CallHandler;
+        public Windows.Foundation.TypedEventHandler<GattCharacteristic, GattValueChangedEventArgs>? EventUpHandler;
+        public Windows.Foundation.TypedEventHandler<BluetoothLEDevice, object>? ConnectionStatusHandler;
+        public Windows.Foundation.TypedEventHandler<GattSession, GattSessionStatusChangedEventArgs>? SessionStatusHandler;
+    }
+
     private readonly AppSettings _settings;
     private readonly ConcurrentDictionary<ulong, DiscoveredBleDevice> _seenDevices = new();
+    private readonly ConcurrentDictionary<ulong, PhoneConnectionSession> _sessions = new();
     private readonly SemaphoreSlim _connectLock = new(1, 1);
     private readonly object _scanLock = new();
     private readonly System.Threading.Timer _devicesUpdatedTimer;
 
     private BluetoothLEAdvertisementWatcher? _watcher;
-    private BluetoothLEDevice? _device;
-    private GattSession? _gattSession;
-    private GattDeviceService? _service;
-    private GattCharacteristic? _statusChar;
-    private GattCharacteristic? _commandChar;
-    private GattCharacteristic? _callChar;
-    private GattCharacteristic? _eventUpChar;
-    private GattCharacteristic? _eventDownChar;
-    private readonly BleFrameCodec _frameCodec = new();
-    private readonly SemaphoreSlim _eventWriteLock = new(1, 1);
-    private CancellationTokenSource? _pollCts;
+    private ulong? _primaryAddress;
+    private ulong? _connectingAddress;
+    private string _connectingName = "";
     private CancellationTokenSource? _activeScanTimeoutCts;
     private CancellationTokenSource? _reconnectScanCts;
 
     private int _autoConnectInFlight;
-    private int _disconnectHandling;
     private int _consecutiveAutoReconnectFailures;
     private int _devicesUpdatePending;
     private int _pruneInFlight;
@@ -52,7 +71,6 @@ public sealed class BleHotspotClient : IDisposable
     private long _lastSeenPruneTick;
     private DateTime _lastAutoConnectAttemptUtc = DateTime.MinValue;
     private DateTime _lastActiveProbeUtc = DateTime.MinValue;
-    private DateTime _lastStatusActivityUtc = DateTime.MinValue;
     private bool _isBackgroundScan;
     private bool _isActiveProbeScan;
     private bool _userRequestedDisconnect;
@@ -62,14 +80,40 @@ public sealed class BleHotspotClient : IDisposable
     public event Action? DevicesUpdated;
     public event Action<CallInfo>? CallStateChanged;
     public event Action<string>? EventJsonReceived;
+    public event Action<ulong, string, CallInfo>? DeviceCallStateChanged;
+    public event Action<ulong, string, string>? DeviceEventJsonReceived;
+    public event Action<ulong, string, HotspotStatus>? DeviceStatusChanged;
+    public event Action<ulong>? DeviceDisconnected;
     public event Action<ulong, string, short>? TargetRssiObserved;
     public event Action<string>? MessageLogged;
 
-    public BleConnectionState ConnectionState { get; private set; } = BleConnectionState.Disconnected;
-    public HotspotStatus CurrentStatus { get; private set; } = new();
-    public CallInfo CurrentCall { get; private set; } = new();
-    public string ConnectedDeviceName { get; private set; } = "";
-    public ulong? ConnectedDeviceAddress { get; private set; }
+    public int ConnectedDeviceCount => _sessions.Count;
+
+    public BleConnectionState ConnectionState
+    {
+        get
+        {
+            if (!_sessions.IsEmpty) return BleConnectionState.Connected;
+            if (_connectingAddress.HasValue) return BleConnectionState.Connecting;
+            return BleConnectionState.Disconnected;
+        }
+    }
+
+    public HotspotStatus CurrentStatus => GetPrimarySession()?.Status ?? new HotspotStatus();
+    public CallInfo CurrentCall => GetPrimarySession()?.Call ?? new CallInfo();
+
+    public string ConnectedDeviceName
+    {
+        get
+        {
+            var primary = GetPrimarySession();
+            if (primary is not null) return primary.DisplayName;
+            if (_connectingAddress.HasValue) return _connectingName;
+            return "";
+        }
+    }
+
+    public ulong? ConnectedDeviceAddress => GetPrimarySession()?.Address ?? _connectingAddress;
     public bool WasUserDisconnected => _userRequestedDisconnect;
     public bool IsScanning { get; private set; }
     public bool IsBackgroundScanning { get; private set; }
@@ -82,6 +126,32 @@ public sealed class BleHotspotClient : IDisposable
         _devicesUpdatedTimer = new System.Threading.Timer(OnDevicesUpdatedTimerTick, null, Timeout.Infinite, Timeout.Infinite);
     }
 
+    private PhoneConnectionSession? GetPrimarySession()
+    {
+        ulong? addr = _primaryAddress;
+        if (addr.HasValue && _sessions.TryGetValue(addr.Value, out var session))
+        {
+            return session;
+        }
+        return _sessions.Values.FirstOrDefault();
+    }
+
+    private PhoneConnectionSession? ResolveSession(ulong? targetAddress)
+    {
+        if (targetAddress.HasValue)
+        {
+            return _sessions.TryGetValue(targetAddress.Value, out var target) ? target : null;
+        }
+        return GetPrimarySession();
+    }
+
+    public IReadOnlyList<(ulong Address, string Name, HotspotStatus Status)> GetConnectedDevicesSnapshot()
+    {
+        return _sessions.Values
+            .Select(s => (s.Address, s.DisplayName, s.Status))
+            .ToList();
+    }
+
     private bool HasReconnectTarget() =>
         _settings.LastDeviceAddress.HasValue || !string.IsNullOrWhiteSpace(_settings.LastDeviceName);
 
@@ -90,28 +160,35 @@ public sealed class BleHotspotClient : IDisposable
         var now = DateTime.UtcNow;
         PruneSeenDevicesIfNeeded(now, force: false);
         var cutoff = now.AddSeconds(-45);
-        var connState = ConnectionState;
-        ulong? connAddr = ConnectedDeviceAddress;
-        string connName = ConnectedDeviceName;
+        ulong? connectingAddr = _connectingAddress;
+        string connectingName = _connectingName;
         ulong? lastAddr = _settings.LastDeviceAddress;
         string lastName = _settings.LastDeviceName;
 
         var results = new List<DiscoveredBleDevice>();
+        var includedAddresses = new HashSet<ulong>();
+
         foreach (var d in _seenDevices.Values)
         {
-            bool isActive = connAddr.HasValue &&
-                d.Address == connAddr.Value &&
-                connState != BleConnectionState.Disconnected;
+            bool isConnected = _sessions.TryGetValue(d.Address, out var session);
+            bool isConnecting = !isConnected && connectingAddr.HasValue && d.Address == connectingAddr.Value;
+            bool isActive = isConnected || isConnecting;
             bool isRecentTarget = d.HasTargetService && d.LastSeen >= cutoff;
             if (!isActive && !isRecentTarget)
                 continue;
 
             string resolvedName = d.Name;
-            if (isActive &&
+            if (isConnected &&
                 (string.IsNullOrWhiteSpace(resolvedName) || resolvedName == "未知设备") &&
-                !string.IsNullOrWhiteSpace(connName))
+                !string.IsNullOrWhiteSpace(session!.DisplayName))
             {
-                resolvedName = connName;
+                resolvedName = session.DisplayName;
+            }
+            else if (isConnecting &&
+                     (string.IsNullOrWhiteSpace(resolvedName) || resolvedName == "未知设备") &&
+                     !string.IsNullOrWhiteSpace(connectingName))
+            {
+                resolvedName = connectingName;
             }
 
             bool hasRecentRssi = isActive
@@ -124,6 +201,11 @@ public sealed class BleHotspotClient : IDisposable
                  resolvedName != "未知设备" &&
                  string.Equals(resolvedName, lastName, StringComparison.OrdinalIgnoreCase));
 
+            var itemState = isConnected
+                ? BleConnectionState.Connected
+                : (isConnecting ? BleConnectionState.Connecting : BleConnectionState.Disconnected);
+
+            includedAddresses.Add(d.Address);
             results.Add(new DiscoveredBleDevice
             {
                 Address = d.Address,
@@ -132,25 +214,40 @@ public sealed class BleHotspotClient : IDisposable
                 Rssi = d.Rssi,
                 HasTargetService = d.HasTargetService || isActive,
                 LastSeen = d.LastSeen,
-                ItemConnectionState = isActive ? connState : BleConnectionState.Disconnected,
+                ItemConnectionState = itemState,
                 IsLastPaired = isLastPaired,
                 HasRecentRssi = hasRecentRssi
             });
         }
 
-        if (connState != BleConnectionState.Disconnected &&
-            connAddr.HasValue &&
-            results.All(r => r.Address != connAddr.Value))
+        foreach (var session in _sessions.Values)
+        {
+            if (includedAddresses.Contains(session.Address)) continue;
+            includedAddresses.Add(session.Address);
+            results.Add(new DiscoveredBleDevice
+            {
+                Address = session.Address,
+                FormattedAddress = FormatMacAddress(session.Address),
+                Name = string.IsNullOrWhiteSpace(session.DisplayName) ? "已连接手机" : session.DisplayName,
+                HasTargetService = true,
+                LastSeen = now,
+                ItemConnectionState = BleConnectionState.Connected,
+                IsLastPaired = lastAddr.HasValue && session.Address == lastAddr.Value,
+                HasRecentRssi = false
+            });
+        }
+
+        if (connectingAddr.HasValue && !includedAddresses.Contains(connectingAddr.Value))
         {
             results.Add(new DiscoveredBleDevice
             {
-                Address = connAddr.Value,
-                FormattedAddress = FormatMacAddress(connAddr.Value),
-                Name = string.IsNullOrWhiteSpace(connName) ? "已连接手机" : connName,
+                Address = connectingAddr.Value,
+                FormattedAddress = FormatMacAddress(connectingAddr.Value),
+                Name = string.IsNullOrWhiteSpace(connectingName) ? "正在连接手机" : connectingName,
                 HasTargetService = true,
                 LastSeen = now,
-                ItemConnectionState = connState,
-                IsLastPaired = true,
+                ItemConnectionState = BleConnectionState.Connecting,
+                IsLastPaired = lastAddr.HasValue && connectingAddr.Value == lastAddr.Value,
                 HasRecentRssi = false
             });
         }
@@ -162,10 +259,6 @@ public sealed class BleHotspotClient : IDisposable
             .ToList();
     }
 
-    /// <summary>
-    /// Starts a timed manual Active scan (25s) to discover nearby devices and read ScanResponse names.
-    /// When the timeout expires, automatically stops or falls back to low-power background passive reconnect.
-    /// </summary>
     public void StartScan()
     {
         if (_disposed) return;
@@ -220,13 +313,10 @@ public sealed class BleHotspotClient : IDisposable
         }
     }
 
-    /// <summary>
-    /// Starts a low-power Passive BLE scan filtered by AirTether ServiceUuid for background auto-reconnect.
-    /// </summary>
     public void StartBackgroundReconnectScan()
     {
         if (_disposed || !_settings.AutoReconnect || _userRequestedDisconnect) return;
-        if (ConnectionState != BleConnectionState.Disconnected || !HasReconnectTarget()) return;
+        if (!_sessions.IsEmpty || _connectingAddress.HasValue || !HasReconnectTarget()) return;
 
         bool started = false;
         string? errorMsg = null;
@@ -274,14 +364,10 @@ public sealed class BleHotspotClient : IDisposable
         }
     }
 
-    /// <summary>
-    /// Runs a brief 5-second Active probe when a target ServiceUuid packet arrives from an unknown MAC
-    /// (e.g. after Android RPA MAC rotation) so we can read LocalName from ScanResponse and auto-reconnect.
-    /// </summary>
     private void TryStartBriefActiveProbeScan()
     {
         if (_disposed || !_settings.AutoReconnect || _userRequestedDisconnect) return;
-        if (ConnectionState != BleConnectionState.Disconnected) return;
+        if (!_sessions.IsEmpty || _connectingAddress.HasValue) return;
         if ((DateTime.UtcNow - _lastActiveProbeUtc).TotalSeconds < BriefActiveProbeCooldownSeconds) return;
 
         lock (_scanLock)
@@ -311,7 +397,6 @@ public sealed class BleHotspotClient : IDisposable
             }
             catch
             {
-                // Fall back to passive scan on failure
                 IsBackgroundScanning = false;
                 _isBackgroundScan = false;
                 _isActiveProbeScan = false;
@@ -345,7 +430,8 @@ public sealed class BleHotspotClient : IDisposable
             }
         }
         else if (!_userRequestedDisconnect &&
-                 ConnectionState == BleConnectionState.Disconnected &&
+                 _sessions.IsEmpty &&
+                 !_connectingAddress.HasValue &&
                  !IsScanning &&
                  !IsBackgroundScanning &&
                  HasReconnectTarget())
@@ -435,7 +521,8 @@ public sealed class BleHotspotClient : IDisposable
 
                 shouldResumePassive = _settings.AutoReconnect &&
                     !_userRequestedDisconnect &&
-                    ConnectionState == BleConnectionState.Disconnected &&
+                    _sessions.IsEmpty &&
+                    !_connectingAddress.HasValue &&
                     HasReconnectTarget();
             }
 
@@ -492,7 +579,7 @@ public sealed class BleHotspotClient : IDisposable
                     {
                         LastError = $"蓝牙扫描停止: {args.Error}";
                     }
-                    else if (_settings.AutoReconnect && !_userRequestedDisconnect && ConnectionState == BleConnectionState.Disconnected && !_disposed)
+                    else if (_settings.AutoReconnect && !_userRequestedDisconnect && _sessions.IsEmpty && !_disposed)
                     {
                         shouldRetryBackground = true;
                     }
@@ -525,10 +612,9 @@ public sealed class BleHotspotClient : IDisposable
 
         bool isKnownAddr = _seenDevices.ContainsKey(addr);
         bool isKnownTargetAddr =
-            (ConnectedDeviceAddress.HasValue && ConnectedDeviceAddress.Value == addr) ||
+            _sessions.ContainsKey(addr) ||
             (_settings.LastDeviceAddress.HasValue && _settings.LastDeviceAddress.Value == addr);
 
-        // Ignore anonymous unrelated advertisements completely to prevent _seenDevices bloat and CPU waste
         if (!hasServiceUuid && !hasLocalName && !isKnownAddr && !isKnownTargetAddr)
         {
             return;
@@ -571,9 +657,9 @@ public sealed class BleHotspotClient : IDisposable
 
         PruneSeenDevicesIfNeeded(now, force: false);
 
-        bool matchesConnectedName = !string.IsNullOrWhiteSpace(ConnectedDeviceName) &&
-            hasLocalName &&
-            string.Equals(localName, ConnectedDeviceName, StringComparison.OrdinalIgnoreCase);
+        bool matchesConnectedName = hasLocalName && _sessions.Values.Any(s =>
+            !string.IsNullOrWhiteSpace(s.DisplayName) &&
+            string.Equals(localName, s.DisplayName, StringComparison.OrdinalIgnoreCase));
 
         if (entry.HasTargetService || isKnownTargetAddr || matchesConnectedName)
         {
@@ -594,7 +680,8 @@ public sealed class BleHotspotClient : IDisposable
 
         if (!_settings.AutoReconnect ||
             _userRequestedDisconnect ||
-            ConnectionState != BleConnectionState.Disconnected)
+            !_sessions.IsEmpty ||
+            _connectingAddress.HasValue)
         {
             return;
         }
@@ -607,8 +694,6 @@ public sealed class BleHotspotClient : IDisposable
 
         if (!matchesLastMac && !matchesLastName)
         {
-            // Passive filtered scan received our ServiceUuid from an unfamiliar MAC (e.g. Android RPA MAC rotation);
-            // briefly probe with Active scan to fetch ScanResponse LocalName so name-based reconnect can trigger.
             if (_isBackgroundScan &&
                 !_isActiveProbeScan &&
                 !hasResolvedName &&
@@ -692,10 +777,9 @@ public sealed class BleHotspotClient : IDisposable
         {
             Interlocked.Exchange(ref _lastSeenPruneTick, nowTick);
 
-            ulong? activeAddr = ConnectionState != BleConnectionState.Disconnected ? ConnectedDeviceAddress : null;
             foreach (var kv in _seenDevices)
             {
-                if (activeAddr.HasValue && kv.Key == activeAddr.Value)
+                if (_sessions.ContainsKey(kv.Key) || _connectingAddress == kv.Key)
                     continue;
 
                 double ageSec = (nowUtc - kv.Value.LastSeen).TotalSeconds;
@@ -710,7 +794,7 @@ public sealed class BleHotspotClient : IDisposable
             {
                 int toRemove = _seenDevices.Count - SeenDevicesMaxEntries;
                 var victims = _seenDevices
-                    .Where(kv => !activeAddr.HasValue || kv.Key != activeAddr.Value)
+                    .Where(kv => !_sessions.ContainsKey(kv.Key) && _connectingAddress != kv.Key)
                     .OrderBy(kv => kv.Value.HasTargetService)
                     .ThenBy(kv => kv.Value.LastSeen)
                     .Take(toRemove)
@@ -746,21 +830,32 @@ public sealed class BleHotspotClient : IDisposable
         }
 
         await _connectLock.WaitAsync().ConfigureAwait(false);
+        PhoneConnectionSession? session = null;
         try
         {
-            if (ConnectionState == BleConnectionState.Connected && ConnectedDeviceAddress == address)
+            if (_sessions.ContainsKey(address))
+            {
+                _primaryAddress = address;
+                StateChanged?.Invoke();
                 return true;
+            }
 
-            await DisconnectInternalAsync(skipRemoteUnsubscribe: true).ConfigureAwait(false);
-
-            ConnectionState = BleConnectionState.Connecting;
-            ConnectedDeviceAddress = address;
-            ConnectedDeviceName = !string.IsNullOrWhiteSpace(displayName)
+            // Multi-device support: do NOT disconnect other already-connected phones!
+            string resolvedName = !string.IsNullOrWhiteSpace(displayName)
                 ? displayName
                 : (_seenDevices.TryGetValue(address, out var seen) ? seen.DisplayTitle : FormatMacAddress(address));
+
+            session = new PhoneConnectionSession
+            {
+                Address = address,
+                DisplayName = resolvedName
+            };
+
+            _connectingAddress = address;
+            _connectingName = resolvedName;
             LastError = "";
             StateChanged?.Invoke();
-            Log($"正在连接 {ConnectedDeviceName}...");
+            Log($"正在连接 {resolvedName}...");
 
             // Stop active scanning during connection handshake to avoid 2.4GHz radio contention
             StopScan();
@@ -793,19 +888,35 @@ public sealed class BleHotspotClient : IDisposable
             {
                 throw new InvalidOperationException("无法创建 BluetoothLEDevice 实例");
             }
-            _device = dev;
-            _device.ConnectionStatusChanged += OnDeviceConnectionStatusChanged;
+            session.Device = dev;
+            var capturedSession = session;
+            session.ConnectionStatusHandler = (sender, _) =>
+            {
+                if (!capturedSession.Closed && sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected)
+                {
+                    TriggerUnexpectedDisconnect(capturedSession, $"设备连接断开 ({capturedSession.DisplayName})");
+                }
+            };
+            dev.ConnectionStatusChanged += session.ConnectionStatusHandler;
 
             try
             {
-                _gattSession = await GattSession.FromDeviceIdAsync(dev.BluetoothDeviceId)
+                var gattSession = await GattSession.FromDeviceIdAsync(dev.BluetoothDeviceId)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(5))
                     .ConfigureAwait(false);
-                if (_gattSession is not null)
+                if (gattSession is not null)
                 {
-                    _gattSession.MaintainConnection = true;
-                    _gattSession.SessionStatusChanged += OnGattSessionStatusChanged;
+                    gattSession.MaintainConnection = true;
+                    session.SessionStatusHandler = (_, args) =>
+                    {
+                        if (!capturedSession.Closed && args.Status == GattSessionStatus.Closed)
+                        {
+                            TriggerUnexpectedDisconnect(capturedSession, $"GATT 会话已关闭 ({capturedSession.DisplayName}: {args.Error})");
+                        }
+                    };
+                    gattSession.SessionStatusChanged += session.SessionStatusHandler;
+                    session.GattSession = gattSession;
                 }
             }
             catch
@@ -815,13 +926,15 @@ public sealed class BleHotspotClient : IDisposable
 
             if (!string.IsNullOrWhiteSpace(dev.Name))
             {
-                ConnectedDeviceName = dev.Name;
+                session.DisplayName = dev.Name;
+                _connectingName = dev.Name;
                 if (_seenDevices.TryGetValue(address, out var cachedEntry))
                 {
                     cachedEntry.Name = dev.Name;
                 }
             }
 
+            // Preserve Uncached -> Cached fallback for Windows 11 + Intel BT + paired phones
             GattDeviceServicesResult? servicesResult = null;
             try
             {
@@ -855,11 +968,11 @@ public sealed class BleHotspotClient : IDisposable
                 throw new InvalidOperationException($"未找到热点 GATT 服务 ({servicesResult.Status})");
             }
 
-            _service = servicesResult.Services[0];
+            session.Service = servicesResult.Services[0];
 
             try
             {
-                var openStatus = await _service.OpenAsync(GattSharingMode.SharedReadAndWrite)
+                var openStatus = await session.Service.OpenAsync(GattSharingMode.SharedReadAndWrite)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(4))
                     .ConfigureAwait(false);
@@ -879,7 +992,7 @@ public sealed class BleHotspotClient : IDisposable
             GattCharacteristicsResult? allCharsResult = null;
             try
             {
-                allCharsResult = await _service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached)
+                allCharsResult = await session.Service.GetCharacteristicsAsync(BluetoothCacheMode.Uncached)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(8))
                     .ConfigureAwait(false);
@@ -894,7 +1007,7 @@ public sealed class BleHotspotClient : IDisposable
                 allCharsResult.Characteristics.Count == 0)
             {
                 Log($"Uncached 特征值列表未成功 ({allCharsResult?.Status.ToString() ?? "Exception"})，回退 Cached 特征值发现");
-                allCharsResult = await _service.GetCharacteristicsAsync(BluetoothCacheMode.Cached)
+                allCharsResult = await session.Service.GetCharacteristicsAsync(BluetoothCacheMode.Cached)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(6))
                     .ConfigureAwait(false);
@@ -907,25 +1020,26 @@ public sealed class BleHotspotClient : IDisposable
 
             foreach (var ch in allCharsResult.Characteristics)
             {
-                if (ch.Uuid == BleProtocol.StatusCharUuid) _statusChar = ch;
-                else if (ch.Uuid == BleProtocol.CommandCharUuid) _commandChar = ch;
-                else if (ch.Uuid == BleProtocol.CallCharUuid) _callChar = ch;
-                else if (ch.Uuid == BleProtocol.EventUpCharUuid) _eventUpChar = ch;
-                else if (ch.Uuid == BleProtocol.EventDownCharUuid) _eventDownChar = ch;
+                if (ch.Uuid == BleProtocol.StatusCharUuid) session.StatusChar = ch;
+                else if (ch.Uuid == BleProtocol.CommandCharUuid) session.CommandChar = ch;
+                else if (ch.Uuid == BleProtocol.CallCharUuid) session.CallChar = ch;
+                else if (ch.Uuid == BleProtocol.EventUpCharUuid) session.EventUpChar = ch;
+                else if (ch.Uuid == BleProtocol.EventDownCharUuid) session.EventDownChar = ch;
             }
 
-            if (_statusChar is null || _commandChar is null)
+            if (session.StatusChar is null || session.CommandChar is null)
             {
                 throw new InvalidOperationException("核心 GATT 特征值不完整");
             }
 
-            if (_eventUpChar is null || _eventDownChar is null)
+            if (session.EventUpChar is null || session.EventDownChar is null)
             {
                 Log($"提示：仅发现 {allCharsResult.Characteristics.Count} 个特征值（缺少互联事件通道），如已升级手机端可取消蓝牙配对后重连以刷新 Windows GATT 缓存");
             }
 
-            _statusChar.ValueChanged += OnStatusCharacteristicValueChanged;
-            var cccdStatus = await _statusChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+            session.StatusHandler = (_, args) => OnSessionStatusValueChanged(capturedSession, args.CharacteristicValue);
+            session.StatusChar.ValueChanged += session.StatusHandler;
+            var cccdStatus = await session.StatusChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                     GattClientCharacteristicConfigurationDescriptorValue.Notify)
                 .AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(5))
@@ -935,30 +1049,31 @@ public sealed class BleHotspotClient : IDisposable
                 Log($"订阅状态通知警告: {cccdStatus}");
             }
 
-            var readResult = await _statusChar.ReadValueAsync(BluetoothCacheMode.Uncached)
+            var readResult = await session.StatusChar.ReadValueAsync(BluetoothCacheMode.Uncached)
                 .AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(5))
                 .ConfigureAwait(false);
             if (readResult.Status != GattCommunicationStatus.Success)
             {
                 await Task.Delay(300).ConfigureAwait(false);
-                readResult = await _statusChar.ReadValueAsync(BluetoothCacheMode.Uncached)
+                readResult = await session.StatusChar.ReadValueAsync(BluetoothCacheMode.Uncached)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(5))
                     .ConfigureAwait(false);
             }
             if (readResult.Status == GattCommunicationStatus.Success)
             {
-                _lastStatusActivityUtc = DateTime.UtcNow;
-                ApplyStatusBuffer(readResult.Value);
+                session.LastStatusActivityUtc = DateTime.UtcNow;
+                ApplySessionStatusBuffer(session, readResult.Value);
             }
 
-            if (_callChar is not null)
+            if (session.CallChar is not null)
             {
-                _callChar.ValueChanged += OnCallCharacteristicValueChanged;
+                session.CallHandler = (_, args) => OnSessionCallValueChanged(capturedSession, args.CharacteristicValue);
+                session.CallChar.ValueChanged += session.CallHandler;
                 try
                 {
-                    await _callChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    await session.CallChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                             GattClientCharacteristicConfigurationDescriptorValue.Notify)
                         .AsTask()
                         .WaitAsync(TimeSpan.FromSeconds(4))
@@ -970,12 +1085,13 @@ public sealed class BleHotspotClient : IDisposable
                 }
             }
 
-            if (_eventUpChar is not null)
+            if (session.EventUpChar is not null)
             {
-                _eventUpChar.ValueChanged += OnEventUpCharacteristicValueChanged;
+                session.EventUpHandler = (_, args) => OnSessionEventUpValueChanged(capturedSession, args.CharacteristicValue);
+                session.EventUpChar.ValueChanged += session.EventUpHandler;
                 try
                 {
-                    await _eventUpChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    await session.EventUpChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                             GattClientCharacteristicConfigurationDescriptorValue.Notify)
                         .AsTask()
                         .WaitAsync(TimeSpan.FromSeconds(4))
@@ -987,28 +1103,41 @@ public sealed class BleHotspotClient : IDisposable
                 }
             }
 
-            ConnectionState = BleConnectionState.Connected;
+            _sessions[address] = session;
+            _primaryAddress = address;
+            _connectingAddress = null;
+            _connectingName = "";
             Interlocked.Exchange(ref _consecutiveAutoReconnectFailures, 0);
             CancelScheduledReconnectScan();
-            _lastStatusActivityUtc = DateTime.UtcNow;
+            session.LastStatusActivityUtc = DateTime.UtcNow;
             _settings.LastDeviceAddress = address;
-            _settings.LastDeviceName = ConnectedDeviceName;
+            _settings.LastDeviceName = session.DisplayName;
             _settings.Save();
 
-            StartStatusKeepAlive();
-            Log($"已连接 {ConnectedDeviceName}");
+            StartStatusKeepAlive(session);
+            Log($"已连接 {session.DisplayName}（当前共 {_sessions.Count} 台设备）");
+            DeviceStatusChanged?.Invoke(session.Address, session.DisplayName, session.Status);
             StateChanged?.Invoke();
             return true;
         }
         catch (Exception ex)
         {
+            if (_connectingAddress == address)
+            {
+                _connectingAddress = null;
+                _connectingName = "";
+            }
             if (!isAutoReconnect)
             {
                 LastError = ex.Message;
             }
             Log($"连接失败 ({ex.GetType().Name} 0x{ex.HResult:X8}): {ex.Message}");
-            await DisconnectInternalAsync(skipRemoteUnsubscribe: true).ConfigureAwait(false);
-            if (_settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
+            if (session is not null)
+            {
+                await DisposeSessionAsync(session, skipRemoteUnsubscribe: true).ConfigureAwait(false);
+            }
+            StateChanged?.Invoke();
+            if (_sessions.IsEmpty && _settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
             {
                 int delayMs;
                 if (isAutoReconnect)
@@ -1046,8 +1175,21 @@ public sealed class BleHotspotClient : IDisposable
         await _connectLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            await DisconnectInternalAsync(skipRemoteUnsubscribe: false).ConfigureAwait(false);
-            Log("已断开蓝牙连接");
+            var allSessions = _sessions.Values.ToList();
+            _sessions.Clear();
+            _primaryAddress = null;
+            _connectingAddress = null;
+            _connectingName = "";
+
+            foreach (var session in allSessions)
+            {
+                await DisposeSessionAsync(session, skipRemoteUnsubscribe: false).ConfigureAwait(false);
+                DeviceDisconnected?.Invoke(session.Address);
+            }
+
+            CallStateChanged?.Invoke(new CallInfo());
+            StateChanged?.Invoke();
+            Log("已断开全部蓝牙连接");
         }
         finally
         {
@@ -1055,164 +1197,194 @@ public sealed class BleHotspotClient : IDisposable
         }
     }
 
-    private async Task DisconnectInternalAsync(bool skipRemoteUnsubscribe)
+    public async Task DisconnectDeviceAsync(ulong address)
     {
-        StopStatusKeepAlive();
+        await _connectLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_sessions.TryRemove(address, out var session))
+            {
+                if (_primaryAddress == address)
+                {
+                    _primaryAddress = _sessions.Keys.FirstOrDefault();
+                    if (_sessions.IsEmpty) _primaryAddress = null;
+                }
+                await DisposeSessionAsync(session, skipRemoteUnsubscribe: false).ConfigureAwait(false);
+                DeviceDisconnected?.Invoke(address);
+                if (_sessions.IsEmpty)
+                {
+                    CallStateChanged?.Invoke(new CallInfo());
+                }
+                StateChanged?.Invoke();
+                Log($"已断开 {session.DisplayName}");
+            }
+        }
+        finally
+        {
+            _connectLock.Release();
+        }
+    }
+
+    private static async Task DisposeSessionAsync(PhoneConnectionSession session, bool skipRemoteUnsubscribe)
+    {
+        session.Closed = true;
+        StopStatusKeepAlive(session);
 
         bool canWriteRemote = !skipRemoteUnsubscribe &&
-            _device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
+            session.Device?.ConnectionStatus == BluetoothConnectionStatus.Connected;
 
-        if (_statusChar is not null)
+        if (session.StatusChar is not null)
         {
-            _statusChar.ValueChanged -= OnStatusCharacteristicValueChanged;
+            if (session.StatusHandler is not null)
+            {
+                session.StatusChar.ValueChanged -= session.StatusHandler;
+                session.StatusHandler = null;
+            }
             if (canWriteRemote)
             {
                 try
                 {
-                    await _statusChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    await session.StatusChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                             GattClientCharacteristicConfigurationDescriptorValue.None)
                         .AsTask()
                         .WaitAsync(TimeSpan.FromMilliseconds(700))
                         .ConfigureAwait(false);
                 }
-                catch
-                {
-                    // Ignore cleanup errors
-                }
+                catch { }
             }
-            _statusChar = null;
+            session.StatusChar = null;
         }
 
-        if (_callChar is not null)
+        if (session.CallChar is not null)
         {
-            _callChar.ValueChanged -= OnCallCharacteristicValueChanged;
+            if (session.CallHandler is not null)
+            {
+                session.CallChar.ValueChanged -= session.CallHandler;
+                session.CallHandler = null;
+            }
             if (canWriteRemote)
             {
                 try
                 {
-                    await _callChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    await session.CallChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                             GattClientCharacteristicConfigurationDescriptorValue.None)
                         .AsTask()
                         .WaitAsync(TimeSpan.FromMilliseconds(700))
                         .ConfigureAwait(false);
                 }
-                catch
-                {
-                    // Ignore cleanup errors
-                }
+                catch { }
             }
-            _callChar = null;
+            session.CallChar = null;
         }
 
-        if (_eventUpChar is not null)
+        if (session.EventUpChar is not null)
         {
-            _eventUpChar.ValueChanged -= OnEventUpCharacteristicValueChanged;
+            if (session.EventUpHandler is not null)
+            {
+                session.EventUpChar.ValueChanged -= session.EventUpHandler;
+                session.EventUpHandler = null;
+            }
             if (canWriteRemote)
             {
                 try
                 {
-                    await _eventUpChar.WriteClientCharacteristicConfigurationDescriptorAsync(
+                    await session.EventUpChar.WriteClientCharacteristicConfigurationDescriptorAsync(
                             GattClientCharacteristicConfigurationDescriptorValue.None)
                         .AsTask()
                         .WaitAsync(TimeSpan.FromMilliseconds(700))
                         .ConfigureAwait(false);
                 }
-                catch
-                {
-                    // Ignore cleanup errors
-                }
+                catch { }
             }
-            _eventUpChar = null;
+            session.EventUpChar = null;
         }
 
-        _eventDownChar = null;
-        _commandChar = null;
-        _service?.Dispose();
-        _service = null;
+        session.EventDownChar = null;
+        session.CommandChar = null;
+        session.Service?.Dispose();
+        session.Service = null;
 
-        if (_gattSession is not null)
+        if (session.GattSession is not null)
         {
-            _gattSession.SessionStatusChanged -= OnGattSessionStatusChanged;
-            _gattSession.Dispose();
-            _gattSession = null;
+            if (session.SessionStatusHandler is not null)
+            {
+                session.GattSession.SessionStatusChanged -= session.SessionStatusHandler;
+                session.SessionStatusHandler = null;
+            }
+            session.GattSession.Dispose();
+            session.GattSession = null;
         }
 
-        if (_device is not null)
+        if (session.Device is not null)
         {
-            _device.ConnectionStatusChanged -= OnDeviceConnectionStatusChanged;
-            _device.Dispose();
-            _device = null;
+            if (session.ConnectionStatusHandler is not null)
+            {
+                session.Device.ConnectionStatusChanged -= session.ConnectionStatusHandler;
+                session.ConnectionStatusHandler = null;
+            }
+            session.Device.Dispose();
+            session.Device = null;
         }
 
-        ConnectionState = BleConnectionState.Disconnected;
-        ConnectedDeviceAddress = null;
-        CurrentStatus = new HotspotStatus();
-        CurrentCall = new CallInfo();
-        CallStateChanged?.Invoke(CurrentCall);
-        StateChanged?.Invoke();
+        try { session.EventWriteLock.Dispose(); } catch { }
     }
 
-    private void OnDeviceConnectionStatusChanged(BluetoothLEDevice sender, object args)
-    {
-        if (sender.ConnectionStatus == BluetoothConnectionStatus.Disconnected &&
-            ConnectionState == BleConnectionState.Connected)
-        {
-            TriggerUnexpectedDisconnect("设备连接断开");
-        }
-    }
-
-    private void OnGattSessionStatusChanged(GattSession sender, GattSessionStatusChangedEventArgs args)
-    {
-        if (args.Status == GattSessionStatus.Closed &&
-            ConnectionState == BleConnectionState.Connected)
-        {
-            TriggerUnexpectedDisconnect($"GATT 会话已关闭 ({args.Error})");
-        }
-    }
-
-    private void TriggerUnexpectedDisconnect(string reason)
+    private void TriggerUnexpectedDisconnect(PhoneConnectionSession session, string reason)
     {
         if (_disposed || _userRequestedDisconnect) return;
-        if (Interlocked.CompareExchange(ref _disconnectHandling, 1, 0) != 0) return;
+        if (Interlocked.CompareExchange(ref session.DisconnectHandling, 1, 0) != 0) return;
 
         Log(reason);
         _ = Task.Run(async () =>
         {
             try
             {
-                ulong? lastAddr = _settings.LastDeviceAddress;
-                string lastName = _settings.LastDeviceName;
+                ulong addr = session.Address;
+                string name = session.DisplayName;
 
                 await _connectLock.WaitAsync().ConfigureAwait(false);
+                bool removed;
+                bool becameEmpty;
                 try
                 {
-                    if (ConnectionState == BleConnectionState.Connected)
+                    removed = _sessions.TryRemove(addr, out _);
+                    if (_primaryAddress == addr)
                     {
-                        // Instant dead-link cleanup (0ms, no hanging CCCD writes over dead link)
-                        await DisconnectInternalAsync(skipRemoteUnsubscribe: true).ConfigureAwait(false);
+                        _primaryAddress = _sessions.IsEmpty ? null : _sessions.Keys.First();
                     }
+                    await DisposeSessionAsync(session, skipRemoteUnsubscribe: true).ConfigureAwait(false);
+                    becameEmpty = _sessions.IsEmpty;
                 }
                 finally
                 {
                     _connectLock.Release();
                 }
 
-                if (_settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
+                if (removed)
+                {
+                    DeviceDisconnected?.Invoke(addr);
+                    if (becameEmpty)
+                    {
+                        CallStateChanged?.Invoke(new CallInfo());
+                    }
+                    StateChanged?.Invoke();
+                }
+
+                if (becameEmpty && _settings.AutoReconnect && !_userRequestedDisconnect && !_disposed)
                 {
                     await Task.Delay(800).ConfigureAwait(false);
-                    if (ConnectionState != BleConnectionState.Disconnected || _disposed || _userRequestedDisconnect)
+                    if (!_sessions.IsEmpty || _disposed || _userRequestedDisconnect)
                         return;
 
-                    // Fast path: try direct link-layer reconnect to known address before passive scan
                     bool attemptedDirectReconnect = false;
                     bool reconnected = false;
-                    if (lastAddr.HasValue && Interlocked.CompareExchange(ref _autoConnectInFlight, 1, 0) == 0)
+                    if (Interlocked.CompareExchange(ref _autoConnectInFlight, 1, 0) == 0)
                     {
                         attemptedDirectReconnect = true;
                         try
                         {
                             _lastAutoConnectAttemptUtc = DateTime.UtcNow;
-                            reconnected = await ConnectAsync(lastAddr.Value, lastName, isAutoReconnect: true)
+                            reconnected = await ConnectAsync(addr, name, isAutoReconnect: true)
                                 .ConfigureAwait(false);
                         }
                         finally
@@ -1221,12 +1393,9 @@ public sealed class BleHotspotClient : IDisposable
                         }
                     }
 
-                    // If direct reconnect wasn't attempted (no known address or already in flight),
-                    // start low-power passive background reconnect scan directly.
-                    // Note: when attemptedDirectReconnect failed, ConnectAsync already scheduled backoff scan.
                     if (!reconnected &&
                         !attemptedDirectReconnect &&
-                        ConnectionState == BleConnectionState.Disconnected &&
+                        _sessions.IsEmpty &&
                         !_disposed &&
                         !_userRequestedDisconnect)
                     {
@@ -1236,7 +1405,7 @@ public sealed class BleHotspotClient : IDisposable
             }
             finally
             {
-                Interlocked.Exchange(ref _disconnectHandling, 0);
+                Interlocked.Exchange(ref session.DisconnectHandling, 0);
             }
         });
     }
@@ -1251,10 +1420,7 @@ public sealed class BleHotspotClient : IDisposable
                 cts.Cancel();
                 cts.Dispose();
             }
-            catch
-            {
-                // Ignore
-            }
+            catch { }
         }
     }
 
@@ -1271,10 +1437,7 @@ public sealed class BleHotspotClient : IDisposable
                 prev.Cancel();
                 prev.Dispose();
             }
-            catch
-            {
-                // Ignore
-            }
+            catch { }
         }
 
         var token = cts.Token;
@@ -1287,7 +1450,8 @@ public sealed class BleHotspotClient : IDisposable
                     !_disposed &&
                     !_userRequestedDisconnect &&
                     _settings.AutoReconnect &&
-                    ConnectionState == BleConnectionState.Disconnected &&
+                    _sessions.IsEmpty &&
+                    !_connectingAddress.HasValue &&
                     !IsScanning)
                 {
                     StartBackgroundReconnectScan();
@@ -1300,31 +1464,26 @@ public sealed class BleHotspotClient : IDisposable
         }, token);
     }
 
-    /// <summary>
-    /// Low-overhead link health check &amp; keep-alive:
-    /// Relies on GATT Notifications and issues a bounded-timeout Read every 18s of idle
-    /// to prevent Windows USB Bluetooth selective suspend / idle supervision drop.
-    /// </summary>
-    private void StartStatusKeepAlive()
+    private void StartStatusKeepAlive(PhoneConnectionSession session)
     {
-        StopStatusKeepAlive();
+        StopStatusKeepAlive(session);
         var cts = new CancellationTokenSource();
-        _pollCts = cts;
+        session.PollCts = cts;
         var token = cts.Token;
 
         _ = Task.Run(async () =>
         {
             int consecutiveFailures = 0;
-            while (!token.IsCancellationRequested)
+            while (!token.IsCancellationRequested && !session.Closed)
             {
                 try
                 {
                     await Task.Delay(6000, token).ConfigureAwait(false);
-                    var ch = _statusChar;
-                    if (ch is null || ConnectionState != BleConnectionState.Connected)
+                    var ch = session.StatusChar;
+                    if (ch is null || session.Closed)
                         continue;
 
-                    if ((DateTime.UtcNow - _lastStatusActivityUtc).TotalSeconds < 18.0)
+                    if ((DateTime.UtcNow - session.LastStatusActivityUtc).TotalSeconds < 18.0)
                     {
                         consecutiveFailures = 0;
                         continue;
@@ -1338,12 +1497,14 @@ public sealed class BleHotspotClient : IDisposable
                     if (res.Status == GattCommunicationStatus.Success)
                     {
                         consecutiveFailures = 0;
-                        _lastStatusActivityUtc = DateTime.UtcNow;
-                        var decoded = BleProtocol.DecodeStatus(res.Value.ToArray());
-                        if (decoded is not null && decoded != CurrentStatus)
+                        session.LastStatusActivityUtc = DateTime.UtcNow;
+                        if (ApplySessionStatusBuffer(session, res.Value))
                         {
-                            CurrentStatus = decoded;
-                            StateChanged?.Invoke();
+                            DeviceStatusChanged?.Invoke(session.Address, session.DisplayName, session.Status);
+                            if (IsPrimarySession(session))
+                            {
+                                StateChanged?.Invoke();
+                            }
                         }
                     }
                     else
@@ -1351,7 +1512,7 @@ public sealed class BleHotspotClient : IDisposable
                         consecutiveFailures++;
                         if (consecutiveFailures >= 3)
                         {
-                            TriggerUnexpectedDisconnect($"GATT 心跳无响应 ({res.Status})");
+                            TriggerUnexpectedDisconnect(session, $"GATT 心跳无响应 ({session.DisplayName}: {res.Status})");
                             break;
                         }
                     }
@@ -1365,7 +1526,7 @@ public sealed class BleHotspotClient : IDisposable
                     consecutiveFailures++;
                     if (consecutiveFailures >= 3)
                     {
-                        TriggerUnexpectedDisconnect("GATT 心跳超时");
+                        TriggerUnexpectedDisconnect(session, $"GATT 心跳超时 ({session.DisplayName})");
                         break;
                     }
                 }
@@ -1373,64 +1534,84 @@ public sealed class BleHotspotClient : IDisposable
         }, token);
     }
 
-    private void StopStatusKeepAlive()
+    private static void StopStatusKeepAlive(PhoneConnectionSession session)
     {
-        try
+        var cts = session.PollCts;
+        session.PollCts = null;
+        if (cts is not null)
         {
-            _pollCts?.Cancel();
-            _pollCts?.Dispose();
-        }
-        catch
-        {
-            // Ignore
-        }
-        _pollCts = null;
-    }
-
-    private void OnStatusCharacteristicValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
-    {
-        _lastStatusActivityUtc = DateTime.UtcNow;
-        if (ApplyStatusBuffer(args.CharacteristicValue))
-        {
-            StateChanged?.Invoke();
+            try
+            {
+                cts.Cancel();
+                cts.Dispose();
+            }
+            catch { }
         }
     }
 
-    private void OnCallCharacteristicValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private bool IsPrimarySession(PhoneConnectionSession session) =>
+        _primaryAddress == session.Address || (_primaryAddress is null && GetPrimarySession()?.Address == session.Address);
+
+    private void OnSessionStatusValueChanged(PhoneConnectionSession session, IBuffer buffer)
     {
-        _lastStatusActivityUtc = DateTime.UtcNow;
-        var bytes = args.CharacteristicValue.ToArray();
-        var decoded = BleProtocol.DecodeCallInfo(bytes);
+        if (session.Closed) return;
+        session.LastStatusActivityUtc = DateTime.UtcNow;
+        if (ApplySessionStatusBuffer(session, buffer))
+        {
+            DeviceStatusChanged?.Invoke(session.Address, session.DisplayName, session.Status);
+            if (IsPrimarySession(session))
+            {
+                StateChanged?.Invoke();
+            }
+        }
+    }
+
+    private void OnSessionCallValueChanged(PhoneConnectionSession session, IBuffer buffer)
+    {
+        if (session.Closed) return;
+        session.LastStatusActivityUtc = DateTime.UtcNow;
+        var decoded = BleProtocol.DecodeCallInfo(buffer.ToArray());
         if (decoded is not null)
         {
-            CurrentCall = decoded;
-            CallStateChanged?.Invoke(decoded);
+            session.Call = decoded;
+            DeviceCallStateChanged?.Invoke(session.Address, session.DisplayName, decoded);
+            if (IsPrimarySession(session))
+            {
+                CallStateChanged?.Invoke(decoded);
+            }
         }
     }
 
-    private void OnEventUpCharacteristicValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
+    private void OnSessionEventUpValueChanged(PhoneConnectionSession session, IBuffer buffer)
     {
-        _lastStatusActivityUtc = DateTime.UtcNow;
-        var json = _frameCodec.FeedChunk(args.CharacteristicValue.ToArray());
+        if (session.Closed) return;
+        session.LastStatusActivityUtc = DateTime.UtcNow;
+        var json = session.FrameCodec.FeedChunk(buffer.ToArray());
         if (!string.IsNullOrWhiteSpace(json))
         {
-            EventJsonReceived?.Invoke(json);
+            DeviceEventJsonReceived?.Invoke(session.Address, session.DisplayName, json);
+            if (IsPrimarySession(session))
+            {
+                EventJsonReceived?.Invoke(json);
+            }
         }
     }
 
-    public async Task<bool> SendEventJsonAsync(string json)
+    public async Task<bool> SendEventJsonAsync(string json, ulong? targetAddress = null)
     {
-        if (ConnectionState != BleConnectionState.Connected || _eventDownChar is null)
+        var session = ResolveSession(targetAddress);
+        if (session is null || session.Closed || session.EventDownChar is null)
             return false;
 
-        await _eventWriteLock.WaitAsync().ConfigureAwait(false);
+        await session.EventWriteLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            int maxPdu = _gattSession is not null ? Math.Clamp((int)_gattSession.MaxPduSize - 3, 20, 200) : 20;
-            var chunks = _frameCodec.Encode(json, maxPdu);
+            if (session.Closed || session.EventDownChar is null) return false;
+            int maxPdu = session.GattSession is not null ? Math.Clamp((int)session.GattSession.MaxPduSize - 3, 20, 200) : 20;
+            var chunks = session.FrameCodec.Encode(json, maxPdu);
             if (chunks.Count == 0) return false;
 
-            var writeOption = _eventDownChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Write)
+            var writeOption = session.EventDownChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.Write)
                 ? GattWriteOption.WriteWithResponse
                 : GattWriteOption.WriteWithoutResponse;
 
@@ -1438,7 +1619,7 @@ public sealed class BleHotspotClient : IDisposable
             {
                 using var writer = new DataWriter();
                 writer.WriteBytes(chunk);
-                var res = await _eventDownChar.WriteValueAsync(writer.DetachBuffer(), writeOption)
+                var res = await session.EventDownChar.WriteValueAsync(writer.DetachBuffer(), writeOption)
                     .AsTask()
                     .WaitAsync(TimeSpan.FromSeconds(5))
                     .ConfigureAwait(false);
@@ -1453,7 +1634,7 @@ public sealed class BleHotspotClient : IDisposable
                     await Task.Delay(20).ConfigureAwait(false);
                 }
             }
-            _lastStatusActivityUtc = DateTime.UtcNow;
+            session.LastStatusActivityUtc = DateTime.UtcNow;
             return true;
         }
         catch (Exception ex)
@@ -1464,36 +1645,36 @@ public sealed class BleHotspotClient : IDisposable
         }
         finally
         {
-            _eventWriteLock.Release();
+            try { session.EventWriteLock.Release(); } catch (ObjectDisposedException) { }
         }
     }
 
-    private bool ApplyStatusBuffer(IBuffer buffer)
+    private static bool ApplySessionStatusBuffer(PhoneConnectionSession session, IBuffer buffer)
     {
-        var bytes = buffer.ToArray();
-        var decoded = BleProtocol.DecodeStatus(bytes);
-        if (decoded is not null && decoded != CurrentStatus)
+        var decoded = BleProtocol.DecodeStatus(buffer.ToArray());
+        if (decoded is not null && decoded != session.Status)
         {
-            CurrentStatus = decoded;
+            session.Status = decoded;
             return true;
         }
         return false;
     }
 
-    public async Task<bool> SendCommandAsync(BleCommand command)
+    public async Task<bool> SendCommandAsync(BleCommand command, ulong? targetAddress = null)
     {
-        if (ConnectionState != BleConnectionState.Connected || _commandChar is null)
+        var session = ResolveSession(targetAddress);
+        if (session is null || session.Closed || session.CommandChar is null)
             return false;
 
         try
         {
             using var writer = new DataWriter();
             writer.WriteByte((byte)command);
-            var writeOption = _commandChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
+            var writeOption = session.CommandChar.CharacteristicProperties.HasFlag(GattCharacteristicProperties.WriteWithoutResponse)
                 ? GattWriteOption.WriteWithoutResponse
                 : GattWriteOption.WriteWithResponse;
 
-            var status = await _commandChar.WriteValueAsync(writer.DetachBuffer(), writeOption)
+            var status = await session.CommandChar.WriteValueAsync(writer.DetachBuffer(), writeOption)
                 .AsTask()
                 .WaitAsync(TimeSpan.FromSeconds(5))
                 .ConfigureAwait(false);
@@ -1504,7 +1685,7 @@ public sealed class BleHotspotClient : IDisposable
                 StateChanged?.Invoke();
                 return false;
             }
-            _lastStatusActivityUtc = DateTime.UtcNow;
+            session.LastStatusActivityUtc = DateTime.UtcNow;
             return true;
         }
         catch (Exception ex)
@@ -1531,30 +1712,28 @@ public sealed class BleHotspotClient : IDisposable
 
         CancelScheduledReconnectScan();
         StopScan();
-        StopStatusKeepAlive();
 
         try
         {
             _devicesUpdatedTimer.Change(Timeout.Infinite, Timeout.Infinite);
             _devicesUpdatedTimer.Dispose();
         }
-        catch
-        {
-            // Ignore
-        }
+        catch { }
 
-        // Run cleanup on a ThreadPool thread with bounded timeout to avoid UI-thread deadlock on exit
         try
         {
-            Task.Run(() => DisconnectInternalAsync(skipRemoteUnsubscribe: true))
-                .Wait(TimeSpan.FromMilliseconds(1500));
+            var all = _sessions.Values.ToList();
+            _sessions.Clear();
+            Task.Run(async () =>
+            {
+                foreach (var s in all)
+                {
+                    await DisposeSessionAsync(s, skipRemoteUnsubscribe: true).ConfigureAwait(false);
+                }
+            }).Wait(TimeSpan.FromMilliseconds(1500));
         }
-        catch
-        {
-            // Ignore shutdown timeouts/errors
-        }
+        catch { }
 
         try { _connectLock.Dispose(); } catch { }
-        try { _eventWriteLock.Dispose(); } catch { }
     }
 }

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using AirTether.Models;
 using Windows.Devices.Bluetooth.Advertisement;
@@ -6,7 +7,7 @@ namespace AirTether.Services;
 
 /// <summary>
 /// Monitors BLE signal strength (RSSI via passive watcher) and unexpected disconnect
-/// to automatically lock Windows when the user walks away with their phone.
+/// across connected phones to automatically lock Windows when the user walks away.
 /// </summary>
 public sealed class ProximityLockService : IDisposable
 {
@@ -18,12 +19,13 @@ public sealed class ProximityLockService : IDisposable
     private readonly System.Threading.Timer _timer;
     private readonly object _stateLock = new();
 
+    private readonly ConcurrentDictionary<ulong, bool> _peerProxEnabled = new();
+    private readonly ConcurrentDictionary<ulong, (short Rssi, DateTime Utc)> _rssiByDevice = new();
+
     private BluetoothLEAdvertisementWatcher? _passiveWatcher;
     private bool _timerRunning;
     private bool _armed;
     private DateTime? _outOfRangeSinceUtc;
-    private short? _latestRssi;
-    private DateTime _latestRssiUtc = DateTime.MinValue;
     private volatile bool _disposed;
 
     public event Action<string>? StatusChanged;
@@ -44,10 +46,35 @@ public sealed class ProximityLockService : IDisposable
         UpdateMonitoringState();
     }
 
-    public void SimulateFarAway(short simulatedRssi = -98)
+    public void SetDeviceEnabled(ulong address, bool enabled)
     {
-        _latestRssi = simulatedRssi;
-        _latestRssiUtc = DateTime.UtcNow;
+        _peerProxEnabled[address] = enabled;
+        _outOfRangeSinceUtc = null;
+        UpdateMonitoringState();
+    }
+
+    public void OnDeviceDisconnected(ulong address)
+    {
+        _rssiByDevice.TryRemove(address, out _);
+    }
+
+    private bool IsDeviceProxEnabled(ulong address)
+    {
+        return !_peerProxEnabled.TryGetValue(address, out var enabled) || enabled;
+    }
+
+    public void SimulateFarAway(short simulatedRssi = -98, ulong? sourceAddress = null)
+    {
+        if (sourceAddress.HasValue && !IsDeviceProxEnabled(sourceAddress.Value))
+        {
+            AppLogger.Log("PROX", $"已忽略来自 {BleHotspotClient.FormatMacAddress(sourceAddress.Value)} 的模拟远离信号（手机端已对该电脑关闭离远锁屏）");
+            return;
+        }
+
+        if (sourceAddress.HasValue)
+        {
+            _rssiByDevice[sourceAddress.Value] = (simulatedRssi, DateTime.UtcNow);
+        }
         AppLogger.Log("PROX", $"收到手机端模拟远离信号 ({simulatedRssi} dBm), EnableProximityLock={_settings.EnableProximityLock}");
         if (_settings.EnableProximityLock)
         {
@@ -69,7 +96,7 @@ public sealed class ProximityLockService : IDisposable
 
     private void OnClientStateChanged()
     {
-        if (_client.ConnectionState == BleConnectionState.Connected)
+        if (_client.ConnectedDeviceCount > 0)
         {
             _armed = true;
             _outOfRangeSinceUtc = null;
@@ -80,6 +107,15 @@ public sealed class ProximityLockService : IDisposable
             _outOfRangeSinceUtc = null;
         }
         UpdateMonitoringState();
+    }
+
+    private bool HasAnyEnabledConnectedDevice()
+    {
+        foreach (var d in _client.GetConnectedDevicesSnapshot())
+        {
+            if (IsDeviceProxEnabled(d.Address)) return true;
+        }
+        return false;
     }
 
     private void UpdateMonitoringState()
@@ -104,7 +140,8 @@ public sealed class ProximityLockService : IDisposable
             }
 
             bool shouldWatch = _settings.EnableProximityLock &&
-                _client.ConnectionState == BleConnectionState.Connected &&
+                _client.ConnectedDeviceCount > 0 &&
+                HasAnyEnabledConnectedDevice() &&
                 !_client.IsScanning &&
                 !_client.IsBackgroundScanning;
 
@@ -160,40 +197,23 @@ public sealed class ProximityLockService : IDisposable
     private void OnPassiveAdvertisement(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
     {
         if (_disposed || !_settings.EnableProximityLock) return;
-
-        ulong address = args.BluetoothAddress;
-        short rssi = args.RawSignalStrengthInDBm;
-        bool matchesAddress = (_client.ConnectedDeviceAddress.HasValue && address == _client.ConnectedDeviceAddress.Value) ||
-            (_settings.LastDeviceAddress.HasValue && address == _settings.LastDeviceAddress.Value);
-
-        if (matchesAddress)
-        {
-            _latestRssi = rssi;
-            _latestRssiUtc = DateTime.UtcNow;
-            return;
-        }
-
-        string localName = args.Advertisement.LocalName;
-        if (!string.IsNullOrWhiteSpace(localName))
-        {
-            CheckAndRecordRssi(address, localName, rssi);
-        }
+        CheckAndRecordRssi(args.BluetoothAddress, args.Advertisement.LocalName, args.RawSignalStrengthInDBm);
     }
 
     private void CheckAndRecordRssi(ulong address, string? localName, short rssi)
     {
-        bool matchesAddress = _client.ConnectedDeviceAddress.HasValue &&
-            address == _client.ConnectedDeviceAddress.Value;
+        var connected = _client.GetConnectedDevicesSnapshot();
+        bool matchesConnected = connected.Any(d =>
+            d.Address == address ||
+            (!string.IsNullOrWhiteSpace(d.Name) &&
+             !string.IsNullOrWhiteSpace(localName) &&
+             string.Equals(d.Name, localName, StringComparison.OrdinalIgnoreCase)));
         bool matchesLast = _settings.LastDeviceAddress.HasValue &&
             address == _settings.LastDeviceAddress.Value;
-        bool matchesName = !string.IsNullOrWhiteSpace(_client.ConnectedDeviceName) &&
-            !string.IsNullOrWhiteSpace(localName) &&
-            string.Equals(localName, _client.ConnectedDeviceName, StringComparison.OrdinalIgnoreCase);
 
-        if (matchesAddress || matchesLast || matchesName)
+        if (matchesConnected || matchesLast)
         {
-            _latestRssi = rssi;
-            _latestRssiUtc = DateTime.UtcNow;
+            _rssiByDevice[address] = (rssi, DateTime.UtcNow);
         }
     }
 
@@ -214,18 +234,52 @@ public sealed class ProximityLockService : IDisposable
             return;
         }
 
+        var connected = _client.GetConnectedDevicesSnapshot();
+        var enabledConnected = connected.Where(d => IsDeviceProxEnabled(d.Address)).ToList();
+
+        // If at least one phone is connected and ALL connected phones disabled proximity lock on Android, do not lock.
+        if (connected.Count > 0 && enabledConnected.Count == 0)
+        {
+            _outOfRangeSinceUtc = null;
+            return;
+        }
+
         int threshold = Math.Clamp(_settings.ProximityRssiThreshold, -95, -55);
         int delaySec = Math.Clamp(_settings.ProximityLockDelaySeconds, 5, 60);
+        var now = DateTime.UtcNow;
 
-        bool awayByDisconnect = _client.ConnectionState != BleConnectionState.Connected;
-        bool hasFreshRssi = _latestRssi.HasValue && (DateTime.UtcNow - _latestRssiUtc).TotalSeconds <= 8;
-        bool awayByWeakRssi = hasFreshRssi && _latestRssi!.Value < threshold;
+        bool awayByDisconnect = connected.Count == 0;
+        bool hasFreshRssi = false;
+        bool awayByWeakRssi = false;
+
+        if (!awayByDisconnect)
+        {
+            // Keep unlocked as long as ANY enabled phone has a strong fresh signal (or no weak fresh signal).
+            bool anyStrongOrUnknown = false;
+            foreach (var d in enabledConnected)
+            {
+                if (_rssiByDevice.TryGetValue(d.Address, out var entry) && (now - entry.Utc).TotalSeconds <= 8)
+                {
+                    hasFreshRssi = true;
+                    if (entry.Rssi >= threshold)
+                    {
+                        anyStrongOrUnknown = true;
+                        break;
+                    }
+                }
+                else
+                {
+                    anyStrongOrUnknown = true;
+                }
+            }
+            awayByWeakRssi = hasFreshRssi && !anyStrongOrUnknown;
+        }
 
         if (awayByDisconnect || awayByWeakRssi)
         {
-            _outOfRangeSinceUtc ??= DateTime.UtcNow;
-            double elapsed = (DateTime.UtcNow - _outOfRangeSinceUtc.Value).TotalSeconds;
-            int requiredSec = awayByDisconnect && !awayByWeakRssi ? Math.Max(delaySec, 15) : delaySec;
+            _outOfRangeSinceUtc ??= now;
+            double elapsed = (now - _outOfRangeSinceUtc.Value).TotalSeconds;
+            int requiredSec = awayByDisconnect && !hasFreshRssi ? Math.Max(delaySec, 15) : delaySec;
             if (elapsed >= requiredSec)
             {
                 _armed = false;

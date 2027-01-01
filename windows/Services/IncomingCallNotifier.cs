@@ -25,7 +25,8 @@ public sealed class IncomingCallNotifier
     private ToastNotifier? _toastNotifier;
     private Action? _detachActiveCallToast;
     private bool _toastRegistered;
-    private string _lastRingingNumber = "";
+    private readonly Dictionary<ulong, string> _lastRingingByDevice = new();
+    private ulong? _activeCallAddress;
 
     public IncomingCallNotifier(BleHotspotClient client)
     {
@@ -40,26 +41,32 @@ public sealed class IncomingCallNotifier
         _toastRegistered = EnsureStartMenuShortcut();
     }
 
-    public void HandleCallState(CallInfo call, string deviceName)
+    public void HandleCallState(CallInfo call, string deviceName, ulong? sourceAddress = null)
     {
+        ulong key = sourceAddress ?? 0;
         if (call.State == CallState.Ringing)
         {
             string number = string.IsNullOrWhiteSpace(call.PhoneNumber) ? "未知号码" : call.PhoneNumber;
-            if (number == _lastRingingNumber)
+            if (_lastRingingByDevice.TryGetValue(key, out var prev) && prev == number)
             {
                 return;
             }
-            _lastRingingNumber = number;
-            ShowIncomingCallToast(number, call.ContactName, deviceName);
+            _lastRingingByDevice[key] = number;
+            _activeCallAddress = sourceAddress;
+            ShowIncomingCallToast(number, call.ContactName, deviceName, sourceAddress);
         }
         else
         {
-            _lastRingingNumber = "";
-            DismissCallToast();
+            _lastRingingByDevice.Remove(key);
+            if (_activeCallAddress == sourceAddress || _lastRingingByDevice.Count == 0)
+            {
+                _activeCallAddress = null;
+                DismissCallToast();
+            }
         }
     }
 
-    private void ShowIncomingCallToast(string phoneNumber, string contactName, string deviceName)
+    private void ShowIncomingCallToast(string phoneNumber, string contactName, string deviceName, ulong? sourceAddress)
     {
         if (!_toastRegistered)
         {
@@ -107,12 +114,12 @@ public sealed class IncomingCallNotifier
                 {
                     if (activatedArgs.Arguments.Contains("action=reject", StringComparison.Ordinal))
                     {
-                        await _client.SendCommandAsync(BleCommand.CallReject);
+                        await _client.SendCommandAsync(BleCommand.CallReject, sourceAddress);
                         DismissCallToast();
                     }
                     else if (activatedArgs.Arguments.Contains("action=silence", StringComparison.Ordinal))
                     {
-                        await _client.SendCommandAsync(BleCommand.CallSilence);
+                        await _client.SendCommandAsync(BleCommand.CallSilence, sourceAddress);
                     }
                 }
             }, detachOnActivate: false);
@@ -138,7 +145,7 @@ public sealed class IncomingCallNotifier
         }
     }
 
-    public void ShowMirroredNotification(string notifKey, string appName, string title, string body, string deviceName)
+    public void ShowMirroredNotification(string notifKey, string appName, string title, string body, string deviceName, ulong? sourceAddress = null)
     {
         EnsureRegistered();
         try
@@ -173,7 +180,7 @@ public sealed class IncomingCallNotifier
                     !string.IsNullOrWhiteSpace(notifKey))
                 {
                     string json = JsonSerializer.Serialize(new { t = "notif_dismiss", key = notifKey });
-                    await _client.SendEventJsonAsync(json);
+                    await _client.SendEventJsonAsync(json, sourceAddress);
                 }
             }, detachOnActivate: true);
 

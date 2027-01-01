@@ -56,7 +56,15 @@ public sealed class FileTransferService : IDisposable
     /// <summary>
     /// Direction A: Phone -> PC fast transfer triggered by BLE "xfer_ready" event.
     /// </summary>
-    public void HandleIncomingTransferOffer(string ip, int port, string token, string fileName, long fileSize, bool needHotspot)
+    public void HandleIncomingTransferOffer(
+        string ip,
+        int port,
+        string token,
+        string fileName,
+        long fileSize,
+        bool needHotspot,
+        ulong? sourceAddress = null,
+        string? sourceSsid = null)
     {
         try { _transferCts?.Cancel(); } catch { }
         try { _transferCts?.Dispose(); } catch { }
@@ -126,7 +134,7 @@ public sealed class FileTransferService : IDisposable
                             ProgressChanged?.Invoke(new FileTransferProgress(false));
                             StatusChanged?.Invoke($"已接收文件: {safeName}");
                             _notifier.ShowFileTransferToast("文件接收完成", $"{safeName} 已保存到 {downloadDir}", downloadDir);
-                            await _client.SendEventJsonAsync(JsonSerializer.Serialize(new { t = "xfer_done", ok = true })).ConfigureAwait(false);
+                            await _client.SendEventJsonAsync(JsonSerializer.Serialize(new { t = "xfer_done", ok = true }), sourceAddress).ConfigureAwait(false);
                             return;
                         }
                     }
@@ -140,7 +148,7 @@ public sealed class FileTransferService : IDisposable
                         if (!wifiConnectTriggered && (needHotspot || _settings.AutoConnectHotspotWifi))
                         {
                             wifiConnectTriggered = true;
-                            string ssid = _resolveTargetSsid();
+                            string ssid = !string.IsNullOrWhiteSpace(sourceSsid) ? sourceSsid.Trim() : _resolveTargetSsid();
                             if (!string.IsNullOrWhiteSpace(ssid))
                             {
                                 StatusChanged?.Invoke($"正在通过热点 {ssid} 建立高速传输通道...");

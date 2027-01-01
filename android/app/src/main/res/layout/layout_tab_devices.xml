@@ -108,150 +108,9 @@
                 android:textSize="12.5sp"
                 android:textStyle="bold" />
 
-            <!-- Primary Live Device Card -->
+            <!-- Empty State Card (Shown when 0 PCs connected) -->
             <com.google.android.material.card.MaterialCardView
-                android:id="@+id/cardDevicePrimary"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_marginBottom="10dp"
-                app:cardBackgroundColor="@color/card_bg"
-                app:cardCornerRadius="20dp"
-                app:cardElevation="0dp"
-                app:strokeColor="@color/card_stroke"
-                app:strokeWidth="1dp">
-
-                <LinearLayout
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="16dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
-
-                        <FrameLayout
-                            android:id="@+id/primaryDeviceIconBg"
-                            android:layout_width="44dp"
-                            android:layout_height="44dp"
-                            android:layout_marginEnd="12dp"
-                            android:background="@drawable/bg_circle_neutral">
-
-                            <ImageView
-                                android:id="@+id/ivPrimaryDeviceIcon"
-                                android:layout_width="22dp"
-                                android:layout_height="22dp"
-                                android:layout_gravity="center"
-                                android:importantForAccessibility="no"
-                                android:src="@drawable/ic_nav_devices"
-                                app:tint="@color/status_neutral" />
-                        </FrameLayout>
-
-                        <LinearLayout
-                            android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:orientation="vertical">
-
-                            <TextView
-                                android:id="@+id/tvPrimaryDeviceName"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:ellipsize="end"
-                                android:maxLines="1"
-                                android:text="等待电脑连接"
-                                android:textColor="@color/text_primary"
-                                android:textSize="15.5sp"
-                                android:textStyle="bold" />
-
-                            <TextView
-                                android:id="@+id/tvPrimaryDeviceSub"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:layout_marginTop="2dp"
-                                android:text="请在 Windows 端 AirTether 点击连接此手机"
-                                android:textColor="@color/text_secondary"
-                                android:textSize="12sp" />
-                        </LinearLayout>
-
-                        <TextView
-                            android:id="@+id/tvPrimaryDevicePill"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginStart="8dp"
-                            android:background="@drawable/bg_pill_neutral"
-                            android:paddingStart="10dp"
-                            android:paddingTop="4dp"
-                            android:paddingEnd="10dp"
-                            android:paddingBottom="4dp"
-                            android:text="离线"
-                            android:textColor="@color/status_neutral"
-                            android:textSize="11.5sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-
-                    <LinearLayout
-                        android:id="@+id/layoutPrimaryDeviceChips"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="12dp"
-                        android:orientation="horizontal"
-                        android:visibility="gone">
-
-                        <TextView
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginEnd="6dp"
-                            android:background="@drawable/bg_pill_blue"
-                            android:paddingStart="9dp"
-                            android:paddingTop="3dp"
-                            android:paddingEnd="9dp"
-                            android:paddingBottom="3dp"
-                            android:text="BLE GATT"
-                            android:textColor="@color/accent_blue"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-
-                        <TextView
-                            android:id="@+id/tvPrimaryDeviceModeChip"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:background="@drawable/bg_pill_green"
-                            android:paddingStart="9dp"
-                            android:paddingTop="3dp"
-                            android:paddingEnd="9dp"
-                            android:paddingBottom="3dp"
-                            android:text="完整协同"
-                            android:textColor="@color/status_green"
-                            android:textSize="11sp"
-                            android:textStyle="bold" />
-                    </LinearLayout>
-                </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
-
-            <!-- Container for Additional Connected Devices (Populated Dynamically if >1) -->
-            <LinearLayout
-                android:id="@+id/layoutExtraConnectedDevices"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginStart="4dp"
-                android:layout_marginTop="10dp"
-                android:layout_marginBottom="8dp"
-                android:text="更多设备槽位"
-                android:textColor="@color/text_secondary"
-                android:textSize="12.5sp"
-                android:textStyle="bold" />
-
-            <!-- Multi-Device Preview / Standby Slot Card -->
-            <com.google.android.material.card.MaterialCardView
-                android:id="@+id/cardDeviceMultiSlot"
+                android:id="@+id/cardDevicesEmpty"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginBottom="10dp"
@@ -269,18 +128,18 @@
                     android:padding="16dp">
 
                     <FrameLayout
-                        android:layout_width="42dp"
-                        android:layout_height="42dp"
+                        android:layout_width="44dp"
+                        android:layout_height="44dp"
                         android:layout_marginEnd="12dp"
-                        android:background="@drawable/bg_circle_blue">
+                        android:background="@drawable/bg_circle_neutral">
 
                         <ImageView
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
+                            android:layout_width="22dp"
+                            android:layout_height="22dp"
                             android:layout_gravity="center"
                             android:importantForAccessibility="no"
-                            android:src="@drawable/ic_ble_radar"
-                            app:tint="@color/accent_blue" />
+                            android:src="@drawable/ic_nav_devices"
+                            app:tint="@color/status_neutral" />
                     </FrameLayout>
 
                     <LinearLayout
@@ -292,16 +151,16 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="待连接设备 · 多端槽位"
+                            android:text="等待电脑连接"
                             android:textColor="@color/text_primary"
-                            android:textSize="14.5sp"
+                            android:textSize="15.5sp"
                             android:textStyle="bold" />
 
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="支持同时管理多台 Windows 电脑，多设备切换与分组控制即将上线"
+                            android:text="请在 Windows 端 AirTether 点击连接此手机"
                             android:textColor="@color/text_secondary"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -310,23 +169,30 @@
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginStart="8dp"
-                        android:background="@drawable/bg_pill_blue"
-                        android:paddingStart="9dp"
-                        android:paddingTop="3dp"
-                        android:paddingEnd="9dp"
-                        android:paddingBottom="3dp"
-                        android:text="就绪"
-                        android:textColor="@color/accent_blue"
-                        android:textSize="11sp"
+                        android:background="@drawable/bg_pill_neutral"
+                        android:paddingStart="10dp"
+                        android:paddingTop="4dp"
+                        android:paddingEnd="10dp"
+                        android:paddingBottom="4dp"
+                        android:text="离线"
+                        android:textColor="@color/status_neutral"
+                        android:textSize="11.5sp"
                         android:textStyle="bold" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
+
+            <!-- Dynamic Expandable Connected PC Cards -->
+            <LinearLayout
+                android:id="@+id/layoutConnectedDevicesList"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical" />
 
             <!-- Tip Card -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="6dp"
+                android:layout_marginTop="8dp"
                 app:cardBackgroundColor="@color/md_theme_surfaceContainerLow"
                 app:cardCornerRadius="18dp"
                 app:cardElevation="0dp"
@@ -342,7 +208,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="连接提示"
+                        android:text="多设备协同说明"
                         android:textColor="@color/text_primary"
                         android:textSize="13.5sp"
                         android:textStyle="bold" />
@@ -352,7 +218,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:lineSpacingExtra="3dp"
-                        android:text="请保持手机蓝牙开启并启动 BLE 后台服务。在另一台安装 AirTether 的 Windows 电脑上点击“扫描设备”即可发现并接入本机。"
+                        android:text="• 默认情况下，所有已连接电脑会同时开启全部协同功能，验证码、通知等将同步推送至每台在线电脑。\n• 点击上方任意一台电脑，可展开功能面板并单独开启或关闭该设备的 8 项协同功能。\n• 本机已保持 BLE 并发广播，另一台 Windows 电脑扫描后即可直接同时接入。"
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp" />
                 </LinearLayout>

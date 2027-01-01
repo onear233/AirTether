@@ -735,7 +735,9 @@ public partial class FlyoutWindow : FluentWindow
 
         TbSubStatus.Text = conn switch
         {
-            BleConnectionState.Connected => $"网络: {st.NetworkLabel}  ·  信号: {st.SignalBars}/4",
+            BleConnectionState.Connected => _client.ConnectedDeviceCount > 1
+                ? $"网络: {st.NetworkLabel}  ·  信号: {st.SignalBars}/4  ·  已连 {_client.ConnectedDeviceCount} 台"
+                : $"网络: {st.NetworkLabel}  ·  信号: {st.SignalBars}/4",
             BleConnectionState.Connecting => "正在建立 BLE GATT 连接...",
             _ => _client.IsScanning
                 ? "正在扫描附近的手机 BLE 服务..."

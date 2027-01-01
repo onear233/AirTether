@@ -12,7 +12,7 @@
     <string name="subtitle_devices">管理已连接与配对的电脑设备</string>
 
     <string name="title_settings">设置</string>
-    <string name="subtitle_settings">热点引擎、权限保活、诊断与关于</string>
+    <string name="subtitle_settings">系统权限、后台保活与关于</string>
 
     <string name="nav_home">控制台</string>
     <string name="nav_devices">设备</string>

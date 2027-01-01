@@ -16,6 +16,11 @@ data class TransferUiState(
     val indeterminate: Boolean = false
 )
 
+data class ConnectedPcDevice(
+    val address: String,
+    val name: String
+)
+
 object ServiceStateHolder {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
@@ -25,6 +30,9 @@ object ServiceStateHolder {
 
     private val _connectedCount = MutableStateFlow(0)
     val connectedCount: StateFlow<Int> = _connectedCount.asStateFlow()
+
+    private val _connectedDevices = MutableStateFlow<List<ConnectedPcDevice>>(emptyList())
+    val connectedDevices: StateFlow<List<ConnectedPcDevice>> = _connectedDevices.asStateFlow()
 
     private val _connectedDeviceNames = MutableStateFlow<List<String>>(emptyList())
     val connectedDeviceNames: StateFlow<List<String>> = _connectedDeviceNames.asStateFlow()
@@ -55,9 +63,10 @@ object ServiceStateHolder {
         _connectedCount.value = count
     }
 
-    fun setConnectedDevices(names: List<String>) {
-        _connectedDeviceNames.value = names
-        _connectedCount.value = names.size
+    fun setConnectedDevices(devices: List<ConnectedPcDevice>) {
+        _connectedDevices.value = devices
+        _connectedDeviceNames.value = devices.map { it.name }
+        _connectedCount.value = devices.size
     }
 
     fun setFindingPhone(ringing: Boolean) {

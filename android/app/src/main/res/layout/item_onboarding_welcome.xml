@@ -46,36 +46,37 @@
                 android:layout_width="88dp"
                 android:layout_height="88dp"
                 android:layout_gravity="center"
+                app:cardBackgroundColor="@android:color/transparent"
                 app:cardCornerRadius="26dp"
                 app:cardElevation="0dp"
                 app:strokeWidth="0dp">
 
-                <ImageView
+                <FrameLayout
                     android:layout_width="match_parent"
-                    android:layout_height="match_parent"
-                    android:contentDescription="@string/app_name"
-                    android:scaleType="centerCrop"
-                    android:src="@mipmap/ic_launcher" />
+                    android:layout_height="match_parent">
+
+                    <ImageView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:importantForAccessibility="no"
+                        android:scaleType="centerCrop"
+                        android:src="@drawable/ic_launcher_background" />
+
+                    <ImageView
+                        android:layout_width="match_parent"
+                        android:layout_height="match_parent"
+                        android:contentDescription="@string/app_name"
+                        android:scaleType="centerCrop"
+                        android:scaleX="1.22"
+                        android:scaleY="1.22"
+                        android:src="@drawable/ic_launcher_adaptive_fg" />
+                </FrameLayout>
             </com.google.android.material.card.MaterialCardView>
         </FrameLayout>
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:background="@drawable/bg_pill_blue"
-            android:paddingStart="12dp"
-            android:paddingTop="5dp"
-            android:paddingEnd="12dp"
-            android:paddingBottom="5dp"
-            android:text="Android × Windows 协同"
-            android:textColor="@color/accent_blue"
-            android:textSize="12sp"
-            android:textStyle="bold" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
             android:gravity="center"
             android:text="欢迎使用 AirTether"
             android:textColor="@color/text_primary"
@@ -88,58 +89,8 @@
             android:layout_marginTop="14dp"
             android:gravity="center"
             android:lineSpacingExtra="5dp"
-            android:text="通过低功耗蓝牙无缝连接 Android 与 Windows，让热点控制、通知同步、剪贴板接力与无网快传浑然一体。"
+            android:text="通过低功耗蓝牙无缝连接手机与电脑\n让热点控制、通知同步、剪贴板接力与无网快传浑然一体。"
             android:textColor="@color/text_secondary"
             android:textSize="15.5sp" />
-
-        <!-- Expressive Tonal Feature Pills -->
-        <LinearLayout
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
-            android:gravity="center"
-            android:orientation="horizontal">
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_pill_green"
-                android:paddingStart="13dp"
-                android:paddingTop="7dp"
-                android:paddingEnd="13dp"
-                android:paddingBottom="7dp"
-                android:text="远程热点"
-                android:textColor="@color/status_green"
-                android:textSize="12.5sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:layout_marginEnd="8dp"
-                android:background="@drawable/bg_pill_blue"
-                android:paddingStart="13dp"
-                android:paddingTop="7dp"
-                android:paddingEnd="13dp"
-                android:paddingBottom="7dp"
-                android:text="通知镜像"
-                android:textColor="@color/accent_blue"
-                android:textSize="12.5sp"
-                android:textStyle="bold" />
-
-            <TextView
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:background="@drawable/bg_pill_amber"
-                android:paddingStart="13dp"
-                android:paddingTop="7dp"
-                android:paddingEnd="13dp"
-                android:paddingBottom="7dp"
-                android:text="无网快传"
-                android:textColor="@color/status_amber"
-                android:textSize="12.5sp"
-                android:textStyle="bold" />
-        </LinearLayout>
     </LinearLayout>
 </ScrollView>

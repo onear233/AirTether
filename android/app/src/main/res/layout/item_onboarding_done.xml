@@ -69,57 +69,5 @@
             android:text="你随时可以在控制台、设备页与设置中调整工作模式和功能权限。"
             android:textColor="@color/text_secondary"
             android:textSize="14.5sp" />
-
-        <!-- Live Configuration Summary Card -->
-        <com.google.android.material.card.MaterialCardView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="28dp"
-            app:cardBackgroundColor="@color/card_bg"
-            app:cardCornerRadius="22dp"
-            app:cardElevation="0dp"
-            app:strokeColor="@color/card_stroke"
-            app:strokeWidth="1dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="18dp">
-
-                <TextView
-                    android:id="@+id/tvOnbSummaryMode"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="工作模式：自动选择"
-                    android:textColor="@color/text_primary"
-                    android:textSize="14.5sp"
-                    android:textStyle="bold" />
-
-                <View
-                    android:layout_width="match_parent"
-                    android:layout_height="1dp"
-                    android:layout_marginTop="12dp"
-                    android:layout_marginBottom="12dp"
-                    android:background="@color/card_stroke" />
-
-                <TextView
-                    android:id="@+id/tvOnbSummaryRequired"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="必选权限：检测中..."
-                    android:textColor="@color/text_secondary"
-                    android:textSize="13.5sp" />
-
-                <TextView
-                    android:id="@+id/tvOnbSummaryOptional"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
-                    android:text="可选权限：检测中..."
-                    android:textColor="@color/text_secondary"
-                    android:textSize="13.5sp" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
     </LinearLayout>
 </ScrollView>

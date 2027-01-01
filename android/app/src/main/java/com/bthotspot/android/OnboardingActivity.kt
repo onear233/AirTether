@@ -17,6 +17,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.OvershootInterpolator
+import android.view.animation.PathInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -45,7 +46,9 @@ class OnboardingActivity : AppCompatActivity() {
     companion object {
         const val PREFS_NAME = "bt_hotspot_prefs"
         const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
+        const val KEY_TUTORIAL_COMPLETED = "app_tutorial_completed"
         const val EXTRA_REPLAY = "extra_replay_onboarding"
+        const val EXTRA_START_TUTORIAL = "extra_start_tutorial"
         private const val PAGE_COUNT = 5
     }
 
@@ -58,7 +61,10 @@ class OnboardingActivity : AppCompatActivity() {
 
     private val dotViews = mutableListOf<View>()
     private val pageHolders = HashMap<Int, View>()
+    private val emphasizedDecelerate = PathInterpolator(0.05f, 0.7f, 0.1f, 1.0f)
     private var currentPosition = 0
+    private var lastAnimatedPosition = -1
+    private var hasAnimatedInitialWelcome = false
     private var isReplay = false
 
     private val permissionLauncher = registerForActivityResult(
@@ -223,16 +229,19 @@ class OnboardingActivity : AppCompatActivity() {
         vpOnboarding.offscreenPageLimit = PAGE_COUNT
         vpOnboarding.setPageTransformer { page, position ->
             val absPos = abs(position)
-            page.alpha = (1f - absPos * 0.42f).coerceIn(0.45f, 1f)
-            val scale = (0.94f + (1f - absPos) * 0.06f).coerceIn(0.94f, 1f)
+            page.alpha = (1f - absPos * 0.30f).coerceIn(0.60f, 1f)
+            val scale = (0.96f + (1f - absPos) * 0.04f).coerceIn(0.96f, 1f)
             page.scaleX = scale
             page.scaleY = scale
-            page.translationX = -position * page.width * 0.06f
+            page.translationX = 0f
         }
 
         vpOnboarding.registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
             override fun onPageSelected(position: Int) {
+                val isSameInitial = position == 0 && lastAnimatedPosition == 0 && hasAnimatedInitialWelcome
+                val fromRight = lastAnimatedPosition < 0 || position >= lastAnimatedPosition
                 currentPosition = position
+                lastAnimatedPosition = position
                 animateIndicatorDots(position)
                 tvStepLabel.text = "${position + 1} / $PAGE_COUNT"
                 btnBack.visibility = if (position == 0) View.INVISIBLE else View.VISIBLE
@@ -241,10 +250,52 @@ class OnboardingActivity : AppCompatActivity() {
                     PAGE_COUNT - 1 -> "进入 AirTether"
                     else -> "下一步"
                 }
-                animatePageHero(position)
+                if (position < PAGE_COUNT - 1) {
+                    if (!isSameInitial) {
+                        animatePageStaggeredEntrance(position, fromRight)
+                    }
+                } else {
+                    animatePageHero(position)
+                }
                 refreshAllDynamicPages()
             }
         })
+    }
+
+    private fun animatePageStaggeredEntrance(position: Int, fromRight: Boolean) {
+        if (position < 0 || position >= PAGE_COUNT - 1) return
+        val pageView = pageHolders[position] ?: return
+        val container = ((pageView as? ViewGroup)?.getChildAt(0) as? ViewGroup) ?: return
+        val offsetPx = (if (fromRight) 44f else -32f) * resources.displayMetrics.density
+
+        var visibleIndex = 0
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i)
+            if (child.visibility != View.VISIBLE) continue
+            child.animate().cancel()
+            child.translationX = offsetPx
+            child.alpha = 0f
+            val delay = (visibleIndex * 42L).coerceAtMost(260L)
+            child.animate()
+                .translationX(0f)
+                .alpha(1f)
+                .setStartDelay(delay)
+                .setDuration(380L)
+                .setInterpolator(emphasizedDecelerate)
+                .withLayer()
+                .start()
+            visibleIndex++
+        }
+    }
+
+    private fun resetPageChildrenTransform(pageView: View) {
+        val container = ((pageView as? ViewGroup)?.getChildAt(0) as? ViewGroup) ?: return
+        for (i in 0 until container.childCount) {
+            val child = container.getChildAt(i)
+            child.animate().cancel()
+            child.translationX = 0f
+            child.alpha = 1f
+        }
     }
 
     private fun animatePageHero(position: Int) {
@@ -290,9 +341,13 @@ class OnboardingActivity : AppCompatActivity() {
             .putBoolean(KEY_ONBOARDING_COMPLETED, true)
             .apply()
 
-        if (!isReplay) {
-            startActivity(Intent(this, MainActivity::class.java))
+        val intent = Intent(this, MainActivity::class.java).apply {
+            putExtra(EXTRA_START_TUTORIAL, true)
+            if (isReplay) {
+                addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            }
         }
+        startActivity(intent)
         finish()
         @Suppress("DEPRECATION")
         overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out)
@@ -377,7 +432,6 @@ class OnboardingActivity : AppCompatActivity() {
         pageHolders[1]?.let { bindModePage(it) }
         pageHolders[2]?.let { bindRequiredPermsPage(it) }
         pageHolders[3]?.let { bindOptionalPermsPage(it) }
-        pageHolders[4]?.let { bindDonePage(it) }
     }
 
     private fun bindModePage(root: View) {
@@ -417,7 +471,6 @@ class OnboardingActivity : AppCompatActivity() {
                 if (hotspotController.mode != mode) {
                     hotspotController.mode = mode
                     bindModePage(root)
-                    pageHolders[4]?.let { bindDonePage(it) }
                 }
             }
         }
@@ -507,26 +560,6 @@ class OnboardingActivity : AppCompatActivity() {
         }
     }
 
-    private fun bindDonePage(root: View) {
-        val tvMode = root.findViewById<TextView>(R.id.tvOnbSummaryMode)
-        val tvReq = root.findViewById<TextView>(R.id.tvOnbSummaryRequired)
-        val tvOpt = root.findViewById<TextView>(R.id.tvOnbSummaryOptional)
-
-        tvMode.text = "工作模式：${hotspotController.mode.displayName}"
-
-        val btOk = hasBluetoothPermissions()
-        val batOk = hasBatteryOptIgnored()
-        val reqDone = (if (btOk) 1 else 0) + (if (batOk) 1 else 0)
-        tvReq.text = "必选权限：已完成 $reqDone / 2 项" +
-            if (reqDone < 2) "（稍后可在控制台顶部提示补齐）" else "（全部就绪）"
-
-        val optDone = (if (NotificationMirrorPrefs.hasNotificationAccess(this)) 1 else 0) +
-            (if (hasPhonePermissions()) 1 else 0) +
-            (if (hasPostNotifPermission()) 1 else 0) +
-            (if (hotspotController.isShizukuGranted()) 1 else 0)
-        tvOpt.text = "可选权限：已开启 $optDone / 4 项"
-    }
-
     private inner class OnboardingPagerAdapter : RecyclerView.Adapter<OnboardingPagerAdapter.PageVH>() {
 
         private val layouts = intArrayOf(
@@ -549,16 +582,20 @@ class OnboardingActivity : AppCompatActivity() {
         override fun onBindViewHolder(holder: PageVH, position: Int) {
             pageHolders[position] = holder.itemView
             when (position) {
-                0 -> if (currentPosition == 0) animatePageHero(0)
+                0 -> if (!hasAnimatedInitialWelcome) {
+                    hasAnimatedInitialWelcome = true
+                    lastAnimatedPosition = 0
+                    holder.itemView.post { animatePageStaggeredEntrance(0, fromRight = true) }
+                }
                 1 -> bindModePage(holder.itemView)
                 2 -> bindRequiredPermsPage(holder.itemView)
                 3 -> bindOptionalPermsPage(holder.itemView)
-                4 -> bindDonePage(holder.itemView)
             }
         }
 
         override fun onViewRecycled(holder: PageVH) {
             super.onViewRecycled(holder)
+            resetPageChildrenTransform(holder.itemView)
             pageHolders.entries.removeAll { it.value === holder.itemView }
         }
 

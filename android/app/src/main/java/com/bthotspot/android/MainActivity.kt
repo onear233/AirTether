@@ -9,6 +9,7 @@ import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
@@ -52,6 +53,7 @@ import com.bthotspot.android.hotspot.HotspotMode
 import com.bthotspot.android.monitor.PhoneStateMonitor
 import com.bthotspot.android.notification.NotificationMirrorPrefs
 import com.bthotspot.android.protocol.BleProtocol
+import com.bthotspot.android.ui.CoachmarkOverlayView
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
@@ -95,6 +97,13 @@ class MainActivity : AppCompatActivity() {
     private var latestHotspotTransitioning = false
     private var latestConnectedDevices: List<ConnectedPcDevice> = emptyList()
     private val expandedDeviceAddresses = mutableSetOf<String>()
+    private var coachmarkOverlay: CoachmarkOverlayView? = null
+    private var isTutorialActive = false
+    private var isTutorialDemoDeviceActive = false
+    private val demoPcDevice = ConnectedPcDevice(
+        address = "DEMO:00:00:00:00:01",
+        name = "示例电脑 (Windows PC)"
+    )
     private var isLoadingWhitelist = false
     private var isUpdatingFeatureSwitch = false
     private var currentTabId = R.id.nav_home
@@ -133,7 +142,11 @@ class MainActivity : AppCompatActivity() {
 
     private val backToHomeCallback = object : OnBackPressedCallback(false) {
         override fun handleOnBackPressed() {
-            binding.bottomNav.selectedItemId = R.id.nav_home
+            if (isTutorialActive) {
+                skipInteractiveTutorial()
+            } else {
+                binding.bottomNav.selectedItemId = R.id.nav_home
+            }
         }
     }
 
@@ -223,6 +236,14 @@ class MainActivity : AppCompatActivity() {
         updateConnectedDevicesUi(ServiceStateHolder.connectedDevices.value)
         checkPrivilegesAndSsid()
         handleIncomingShareIntent(intent)
+
+        val shouldStartTutorial = intent.getBooleanExtra(OnboardingActivity.EXTRA_START_TUTORIAL, false) ||
+            !getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(OnboardingActivity.KEY_TUTORIAL_COMPLETED, false)
+        if (shouldStartTutorial) {
+            intent.removeExtra(OnboardingActivity.EXTRA_START_TUTORIAL)
+            binding.mainWindowRoot.post { startInteractiveTutorial() }
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -248,6 +269,10 @@ class MainActivity : AppCompatActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleIncomingShareIntent(intent)
+        if (intent.getBooleanExtra(OnboardingActivity.EXTRA_START_TUTORIAL, false)) {
+            intent.removeExtra(OnboardingActivity.EXTRA_START_TUTORIAL)
+            binding.mainWindowRoot.post { startInteractiveTutorial() }
+        }
     }
 
     @Suppress("DEPRECATION")
@@ -300,6 +325,8 @@ class MainActivity : AppCompatActivity() {
         activeDiagDialog?.dismiss()
         activeFeatureDialog?.dismiss()
         activeRemoteHotspotDialog?.dismiss()
+        coachmarkOverlay?.let { binding.mainWindowRoot.removeView(it) }
+        coachmarkOverlay = null
         super.onDestroy()
     }
 
@@ -311,7 +338,7 @@ class MainActivity : AppCompatActivity() {
         }
         val wasDifferent = currentTabId != tabId
         currentTabId = tabId
-        backToHomeCallback.isEnabled = tabId != R.id.nav_home
+        backToHomeCallback.isEnabled = isTutorialActive || tabId != R.id.nav_home
 
         when (tabId) {
             R.id.nav_devices -> {
@@ -327,6 +354,7 @@ class MainActivity : AppCompatActivity() {
                 binding.tvTopSubtitle.setText(R.string.subtitle_dashboard)
             }
         }
+        binding.btnTopHelp.visibility = if (tabId == R.id.nav_devices) View.VISIBLE else View.GONE
 
         listOf(binding.tabDashboard.root, binding.tabDevices.root, binding.tabSettings.root).forEach { v ->
             v.animate().cancel()
@@ -447,8 +475,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         val versionText = "v${getAppVersionName()}"
-        binding.tvTopVersionBadge.text = versionText
         settingsUi.tvSettingsAboutVersion.text = versionText
+
+        binding.btnTopHelp.setOnClickListener {
+            showDevicesHelpSheet()
+        }
 
         settingsUi.rowSettingsDiagnostics.setOnClickListener {
             showDiagnosticsBottomSheet()
@@ -552,6 +583,18 @@ class MainActivity : AppCompatActivity() {
         } else {
             "无网高速互传 · 支持系统分享菜单"
         }
+    }
+
+    private fun showDevicesHelpSheet() {
+        val sheetDialog = BottomSheetDialog(this)
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_devices_help_sheet, null)
+        sheetDialog.setContentView(view)
+        view.findViewById<View>(R.id.btnDevicesHelpClose).setOnClickListener {
+            sheetDialog.dismiss()
+        }
+        sheetDialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheetDialog.behavior.skipCollapsed = true
+        sheetDialog.show()
     }
 
     private fun showRemoteHotspotSheet() {
@@ -1651,8 +1694,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateConnectedDevicesUi(devices: List<ConnectedPcDevice>) {
         latestConnectedDevices = devices
-        val count = devices.size
-        val activeAddrs = devices.mapTo(mutableSetOf()) { it.address }
+        val displayedDevices = if (isTutorialDemoDeviceActive) {
+            listOf(demoPcDevice) + devices.filterNot { it.address == demoPcDevice.address }
+        } else {
+            devices
+        }
+        val count = displayedDevices.size
+        val realCount = devices.size
+        val activeAddrs = displayedDevices.mapTo(mutableSetOf()) { it.address }
         expandedDeviceAddresses.retainAll(activeAddrs)
 
         val dash = binding.tabDashboard
@@ -1660,9 +1709,9 @@ class MainActivity : AppCompatActivity() {
         val green = ContextCompat.getColor(this, R.color.status_green)
         val neutral = ContextCompat.getColor(this, R.color.status_neutral)
 
-        // Dashboard top connected device card (above BLE Engine card)
-        if (count > 0) {
-            dash.tvDashDeviceName.text = if (count == 1) devices[0].name else "${devices[0].name} 等 $count 台设备"
+        // Dashboard top connected device card reflects real connected devices
+        if (realCount > 0) {
+            dash.tvDashDeviceName.text = if (realCount == 1) devices[0].name else "${devices[0].name} 等 $realCount 台设备"
             dash.tvDashDeviceSub.text = "正在协同 · 点击管理多设备"
             dash.tvDashDeviceBadge.text = "已连接"
             dash.tvDashDeviceBadge.setBackgroundResource(R.drawable.bg_pill_green)
@@ -1686,7 +1735,7 @@ class MainActivity : AppCompatActivity() {
         if (count > 0) {
             dev.tvDevicesCountPill.setBackgroundResource(R.drawable.bg_pill_green)
             dev.tvDevicesCountPill.setTextColor(green)
-            dev.tvDevicesSummary.text = "当前已有 $count 台电脑正在协同连接 · 点击设备可单独配置功能"
+            dev.tvDevicesSummary.text = "已连接到${count}台设备"
             dev.cardDevicesEmpty.visibility = View.GONE
         } else {
             dev.tvDevicesCountPill.setBackgroundResource(R.drawable.bg_pill_neutral)
@@ -1699,7 +1748,7 @@ class MainActivity : AppCompatActivity() {
         dev.layoutConnectedDevicesList.removeAllViews()
         val totalFeatures = DeviceFeature.entries.size
 
-        for (pc in devices) {
+        for (pc in displayedDevices) {
             val card = inflater.inflate(R.layout.item_connected_device_card, dev.layoutConnectedDevicesList, false)
             val rowHeader = card.findViewById<View>(R.id.rowDeviceHeader)
             val tvName = card.findViewById<TextView>(R.id.tvDeviceName)
@@ -1714,8 +1763,7 @@ class MainActivity : AppCompatActivity() {
 
             fun refreshDeviceSub() {
                 val enabledCount = DeviceFeaturePrefs.enabledCount(this, pc.address)
-                val hint = if (isExpanded) "点击收起配置" else "点击展开配置"
-                tvSub.text = "已开启 $enabledCount/$totalFeatures 项功能 · $hint"
+                tvSub.text = "已开启 $enabledCount/$totalFeatures 项功能"
             }
 
             refreshDeviceSub()
@@ -1736,9 +1784,11 @@ class MainActivity : AppCompatActivity() {
                         tile.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
                     }.start()
                     refreshDeviceSub()
-                    BleHotspotService.syncDeviceFeatures(pc.address)
-                    val action = if (nextEnabled) "开启" else "关闭"
-                    ServiceStateHolder.addLog("已为 ${pc.name} ${action}「${feature.label}」")
+                    if (pc.address != demoPcDevice.address) {
+                        BleHotspotService.syncDeviceFeatures(pc.address)
+                        val action = if (nextEnabled) "开启" else "关闭"
+                        ServiceStateHolder.addLog("已为 ${pc.name} ${action}「${feature.label}」")
+                    }
                 }
 
                 parentRow.addView(tile)
@@ -1757,6 +1807,211 @@ class MainActivity : AppCompatActivity() {
             }
 
             dev.layoutConnectedDevicesList.addView(card)
+        }
+    }
+
+    private fun startInteractiveTutorial() {
+        if (isTutorialActive) return
+        isTutorialActive = true
+        backToHomeCallback.isEnabled = true
+
+        val overlay = CoachmarkOverlayView(this).also {
+            coachmarkOverlay = it
+            binding.mainWindowRoot.addView(
+                it,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        showTutorialStep1(overlay)
+    }
+
+    private fun resolveTargetRectInOverlay(targetView: View, clipParent: View? = null): RectF? {
+        val overlay = coachmarkOverlay ?: return null
+        if (!targetView.isShown || targetView.width == 0 || targetView.height == 0) return null
+
+        val targetLoc = IntArray(2)
+        val overlayLoc = IntArray(2)
+        targetView.getLocationInWindow(targetLoc)
+        overlay.getLocationInWindow(overlayLoc)
+
+        val rect = RectF(
+            (targetLoc[0] - overlayLoc[0]).toFloat(),
+            (targetLoc[1] - overlayLoc[1]).toFloat(),
+            (targetLoc[0] - overlayLoc[0] + targetView.width).toFloat(),
+            (targetLoc[1] - overlayLoc[1] + targetView.height).toFloat()
+        )
+
+        if (clipParent != null && clipParent.isShown && clipParent.width > 0 && clipParent.height > 0) {
+            val clipLoc = IntArray(2)
+            clipParent.getLocationInWindow(clipLoc)
+            val clipRect = RectF(
+                (clipLoc[0] - overlayLoc[0]).toFloat(),
+                (clipLoc[1] - overlayLoc[1]).toFloat(),
+                (clipLoc[0] - overlayLoc[0] + clipParent.width).toFloat(),
+                (clipLoc[1] - overlayLoc[1] + clipParent.height).toFloat()
+            )
+            rect.intersect(clipRect)
+        }
+        return if (rect.width() > 0f && rect.height() > 0f) rect else null
+    }
+
+    private fun showTutorialStep1(overlay: CoachmarkOverlayView) {
+        if (!isTutorialActive) return
+        binding.bottomNav.selectedItemId = R.id.nav_home
+        binding.tabDashboard.scrollDashboard.scrollTo(0, 0)
+        binding.tabDashboard.cardHeroBle.postDelayed({
+            if (!isTutorialActive) return@postDelayed
+            val rect = resolveTargetRectInOverlay(
+                binding.tabDashboard.cardHeroBle,
+                binding.tabDashboard.scrollDashboard
+            )
+            overlay.showStep(
+                targetRect = rect,
+                stepBadge = "1 / 4",
+                title = "第一部分：蓝牙协同开关",
+                body = "这是本应用的主开关，开启后电脑端即可扫描到此设备；在首次配对后后续自动连接",
+                actionLabel = "下一步",
+                onNext = { showTutorialStep2(overlay) },
+                onSkip = { skipInteractiveTutorial() }
+            )
+        }, 180L)
+    }
+
+    private fun showTutorialStep2(overlay: CoachmarkOverlayView) {
+        if (!isTutorialActive) return
+        val scroll = binding.tabDashboard.scrollDashboard
+        val child = scroll.getChildAt(0)
+        val maxScroll = if (child != null) (child.height - scroll.height).coerceAtLeast(0) else 0
+        scroll.smoothScrollTo(0, maxScroll)
+        scroll.postDelayed({
+            if (!isTutorialActive) return@postDelayed
+            val rect = resolveTargetRectInOverlay(binding.tabDashboard.cardFeatureHub, scroll)
+            overlay.showStep(
+                targetRect = rect,
+                stepBadge = "2 / 4",
+                title = "第二部分：跨端协同功能",
+                body = "这是本应用的主要功能，点击每一项可查看介绍与对应设置",
+                actionLabel = "下一步",
+                onNext = { showTutorialStep3(overlay) },
+                onSkip = { skipInteractiveTutorial() }
+            )
+        }, 420L)
+    }
+
+    private fun showTutorialStep3(overlay: CoachmarkOverlayView) {
+        if (!isTutorialActive) return
+        isTutorialDemoDeviceActive = true
+        expandedDeviceAddresses.add(demoPcDevice.address)
+        updateConnectedDevicesUi(latestConnectedDevices)
+        binding.bottomNav.selectedItemId = R.id.nav_devices
+
+        val scroll = binding.tabDevices.scrollDevices
+        scroll.postDelayed({
+            if (!isTutorialActive) return@postDelayed
+            val demoCard = binding.tabDevices.layoutConnectedDevicesList.getChildAt(0)
+            if (demoCard != null) {
+                val targetY = (demoCard.top - (12 * resources.displayMetrics.density).roundToInt()).coerceAtLeast(0)
+                scroll.smoothScrollTo(0, targetY)
+            }
+            scroll.postDelayed({
+                if (!isTutorialActive) return@postDelayed
+                val card = binding.tabDevices.layoutConnectedDevicesList.getChildAt(0)
+                val rect = if (card != null) resolveTargetRectInOverlay(card, scroll) else null
+                overlay.showStep(
+                    targetRect = rect,
+                    stepBadge = "3 / 4",
+                    title = "第三部分：多设备管理",
+                    body = "在此处可以配置每台设备的功能可用性，按下功能对应的按钮可切换开启或关闭状态；若连接到了多台电脑，这些设置通常很有用\n若您开启了多台设备的同一功能，应用将会在推送时询问目标设备",
+                    actionLabel = "下一步",
+                    onNext = { showTutorialStep4(overlay) },
+                    onSkip = { skipInteractiveTutorial() }
+                )
+            }, 300L)
+        }, 220L)
+    }
+
+    private fun showTutorialStep4(overlay: CoachmarkOverlayView) {
+        if (!isTutorialActive) return
+        cleanupTutorialDemoDevice()
+        binding.bottomNav.selectedItemId = R.id.nav_settings
+        val scroll = binding.tabSettings.scrollSettings
+        scroll.scrollTo(0, 0)
+        scroll.postDelayed({
+            if (!isTutorialActive) return@postDelayed
+            val rect = resolveTargetRectInOverlay(binding.tabSettings.layoutSettingsContent, scroll)
+            overlay.showStep(
+                targetRect = rect,
+                stepBadge = "4 / 4",
+                title = "第四部分：设置页面",
+                body = "在此处可以检查权限以及针对应用做其他设置",
+                actionLabel = "完成",
+                onNext = { showTutorialCompletionStep(overlay) },
+                onSkip = { skipInteractiveTutorial() }
+            )
+        }, 220L)
+    }
+
+    private fun showTutorialCompletionStep(overlay: CoachmarkOverlayView) {
+        if (!isTutorialActive) return
+        binding.bottomNav.selectedItemId = R.id.nav_home
+        binding.tabDashboard.scrollDashboard.scrollTo(0, 0)
+        binding.mainWindowRoot.postDelayed({
+            if (!isTutorialActive) return@postDelayed
+            overlay.showStep(
+                targetRect = null,
+                stepBadge = null,
+                title = "恭喜！您已完成新手教学",
+                body = "您随时可在关于页面重新观看引导",
+                actionLabel = "开始使用",
+                isCompletion = true,
+                onNext = { finishInteractiveTutorial() },
+                onSkip = { finishInteractiveTutorial() }
+            )
+        }, 200L)
+    }
+
+    private fun cleanupTutorialDemoDevice() {
+        if (isTutorialDemoDeviceActive) {
+            isTutorialDemoDeviceActive = false
+            expandedDeviceAddresses.remove(demoPcDevice.address)
+            updateConnectedDevicesUi(latestConnectedDevices)
+        }
+    }
+
+    private fun markTutorialCompleted() {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(OnboardingActivity.KEY_TUTORIAL_COMPLETED, true)
+            .apply()
+    }
+
+    private fun skipInteractiveTutorial() {
+        if (!isTutorialActive) return
+        isTutorialActive = false
+        markTutorialCompleted()
+        cleanupTutorialDemoDevice()
+        backToHomeCallback.isEnabled = currentTabId != R.id.nav_home
+        val overlay = coachmarkOverlay
+        coachmarkOverlay = null
+        overlay?.dismiss {
+            binding.mainWindowRoot.removeView(overlay)
+        }
+        showAnchoredSnackbar("已跳过引导，您随时可在设置中的关于页面再次观看演示")
+    }
+
+    private fun finishInteractiveTutorial() {
+        if (!isTutorialActive) return
+        isTutorialActive = false
+        markTutorialCompleted()
+        cleanupTutorialDemoDevice()
+        backToHomeCallback.isEnabled = currentTabId != R.id.nav_home
+        val overlay = coachmarkOverlay
+        coachmarkOverlay = null
+        overlay?.dismiss {
+            binding.mainWindowRoot.removeView(overlay)
         }
     }
 
@@ -2009,7 +2264,7 @@ class MainActivity : AppCompatActivity() {
         settingsUi.btnSettingsCheckPerms.text = if (hasMissingPerms) "立即授权" else "已授权"
 
         settingsUi.tvBatteryOptState.text = if (batteryIgnored) {
-            "已设为无限制（后台保活已就绪）"
+            "已设为无限制"
         } else {
             "受系统省电策略限制，息屏后可能断连"
         }
@@ -2025,24 +2280,24 @@ class MainActivity : AppCompatActivity() {
                 "基础模式",
                 R.color.status_neutral,
                 R.drawable.bg_pill_neutral,
-                "已手动选择基础模式（支持基础互联与快传，电脑端不可开关热点）"
+                "已手动选择基础模式，电脑端不可开关热点"
             )
             HotspotMode.SHIZUKU -> when {
                 shizukuGranted -> Quad("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Shizuku 已授权，支持远程开关手机热点")
                 shizukuRunning -> Quad("Shizuku 待授权", R.color.status_amber, R.drawable.bg_pill_amber, "检测到 Shizuku 运行中，点击右侧按钮完成授权；未授权时以基础模式运行")
-                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "Shizuku 未启动，当前以基础模式运行（支持互联与快传，热点开关不可用）")
+                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "Shizuku 未启动，当前以基础模式运行，热点开关不可用")
             }
             HotspotMode.ROOT -> when (rootAvailable) {
                 null -> Quad("检测 Root 中...", R.color.status_amber, R.drawable.bg_pill_amber, "正在检测 Root 特权通道...")
                 true -> Quad("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Root 已授权，支持远程开关手机热点")
-                false -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未检测到 Root 权限，当前以基础模式运行（支持互联与快传）")
+                false -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未检测到 Root 权限，当前以基础模式运行")
             }
             HotspotMode.AUTO -> when {
                 shizukuGranted -> Quad("Shizuku 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Shizuku 已授权，支持远程开关手机热点")
                 isRootOk -> Quad("Root 已就绪", R.color.status_green, R.drawable.bg_pill_green, "Root 已授权，支持远程开关手机热点")
                 rootAvailable == null -> Quad("检测环境中...", R.color.status_amber, R.drawable.bg_pill_amber, "正在检测 Shizuku / Root 特权状态...")
                 shizukuRunning -> Quad("待授权 Shizuku", R.color.status_amber, R.drawable.bg_pill_amber, "Shizuku 已运行但尚未授权，当前以基础模式运行")
-                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未启动 Shizuku/Root，当前以基础模式运行（可正常基础互联与文件快传）")
+                else -> Quad("基础模式", R.color.status_neutral, R.drawable.bg_pill_neutral, "未启动 Shizuku/Root，当前以基础模式运行")
             }
         }
 

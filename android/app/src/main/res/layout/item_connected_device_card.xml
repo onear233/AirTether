@@ -67,7 +67,7 @@
                     android:layout_marginTop="2dp"
                     android:ellipsize="end"
                     android:maxLines="1"
-                    android:text="已开启 8/8 项功能 · 点击展开配置"
+                    android:text="已开启 8/8 项功能"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -122,7 +122,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginStart="6dp"
                 android:layout_marginBottom="6dp"
-                android:text="功能权限（点击图标切换开关）"
+                android:text="功能权限"
                 android:textColor="@color/text_secondary"
                 android:textSize="11.5sp"
                 android:textStyle="bold" />

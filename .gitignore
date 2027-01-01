@@ -21,6 +21,7 @@ captures/
 **/bin/
 **/obj/
 **/publish/
+**/dist/
 *.user
 *.suo
 *.userosscache

@@ -60,6 +60,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val KEY_SELECTED_TAB = "selected_tab_id"
+        private const val PREFS_NAME = "bt_hotspot_prefs"
+        private const val KEY_DEV_MODE = "dev_mode_enabled"
     }
 
     private lateinit var binding: ActivityMainBinding
@@ -444,7 +446,9 @@ class MainActivity : AppCompatActivity() {
             showAnchoredSnackbar(msg)
         }
 
-        settingsUi.tvSettingsAboutVersion.text = "v${getAppVersionName()}"
+        val versionText = "v${getAppVersionName()}"
+        binding.tvTopVersionBadge.text = versionText
+        settingsUi.tvSettingsAboutVersion.text = versionText
 
         settingsUi.rowSettingsDiagnostics.setOnClickListener {
             showDiagnosticsBottomSheet()
@@ -453,6 +457,16 @@ class MainActivity : AppCompatActivity() {
         settingsUi.rowSettingsAbout.setOnClickListener {
             showAboutBottomSheet()
         }
+    }
+
+    private fun isDeveloperModeEnabled(): Boolean {
+        return getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEV_MODE, false)
+    }
+
+    private fun setDeveloperModeEnabled(enabled: Boolean) {
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_DEV_MODE, enabled).apply()
     }
 
     private fun isBatteryOptimizationIgnored(): Boolean {
@@ -468,8 +482,8 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName ?: "1.1.0"
-        }.getOrDefault("1.1.0")
+            info.versionName ?: "1.2.0"
+        }.getOrDefault("1.2.0")
     }
 
     private fun showDiagnosticsBottomSheet() {
@@ -481,13 +495,20 @@ class MainActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val logsContainer = sheetView.findViewById<View>(R.id.sheetLogsContainer)
         logsContainer.layoutParams = logsContainer.layoutParams.apply {
-            height = (resources.displayMetrics.heightPixels * 0.42f).roundToInt()
-                .coerceIn((220 * density).roundToInt(), (420 * density).roundToInt())
+            height = (resources.displayMetrics.heightPixels * 0.34f).roundToInt()
+                .coerceIn((200 * density).roundToInt(), (360 * density).roundToInt())
         }
 
         val tvDiagMode = sheetView.findViewById<TextView>(R.id.tvDiagModeStatus)
         val tvDiagDesc = sheetView.findViewById<TextView>(R.id.tvDiagHotspotDesc)
         val btnDiagHotspot = sheetView.findViewById<com.google.android.material.button.MaterialButton>(R.id.btnDiagToggleHotspotLocal)
+        val cardDevMode = sheetView.findViewById<View>(R.id.cardDiagDevMode)
+        val btnDisableDev = sheetView.findViewById<View>(R.id.btnDiagDisableDevMode)
+        val btnDevSimCall = sheetView.findViewById<View>(R.id.btnDevSimCall)
+        val btnDevSimFarAway = sheetView.findViewById<View>(R.id.btnDevSimFarAway)
+        val btnDevSimClipboard = sheetView.findViewById<View>(R.id.btnDevSimClipboard)
+        val btnDevSimFile = sheetView.findViewById<View>(R.id.btnDevSimFile)
+        val btnDevSimNotif = sheetView.findViewById<View>(R.id.btnDevSimNotif)
         val tvCount = sheetView.findViewById<TextView>(R.id.tvSheetLogCount)
         val tvLogs = sheetView.findViewById<TextView>(R.id.tvSheetLogs)
         val scrollLogs = sheetView.findViewById<android.widget.ScrollView>(R.id.scrollSheetLogs)
@@ -506,6 +527,93 @@ class MainActivity : AppCompatActivity() {
 
         btnDiagHotspot.setOnClickListener {
             toggleLocalHotspot()
+        }
+
+        cardDevMode.visibility = if (isDeveloperModeEnabled()) View.VISIBLE else View.GONE
+        btnDisableDev.setOnClickListener {
+            setDeveloperModeEnabled(false)
+            cardDevMode.visibility = View.GONE
+            Toast.makeText(this, "已关闭开发者模式", Toast.LENGTH_SHORT).show()
+        }
+
+        fun ensureConnectedForDev(): Boolean {
+            if (!ServiceStateHolder.isRunning.value || ServiceStateHolder.connectedCount.value <= 0) {
+                Toast.makeText(this, "请先启动 BLE 服务并连接电脑", Toast.LENGTH_SHORT).show()
+                return false
+            }
+            return true
+        }
+
+        btnDevSimCall.setOnClickListener {
+            if (!ensureConnectedForDev()) return@setOnClickListener
+            if (BleHotspotService.simulateIncomingCall()) {
+                Toast.makeText(this, "已向电脑发送模拟来电（12秒后自动结束）", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "电脑未订阅来电通道，发送失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnDevSimFarAway.setOnClickListener {
+            if (!ensureConnectedForDev()) return@setOnClickListener
+            if (BleHotspotService.simulateFarAway()) {
+                Toast.makeText(this, "已向电脑发送模拟远离信号 (-98 dBm)", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "电脑未订阅互联事件通道（请尝试取消配对刷新 GATT 缓存）", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnDevSimClipboard.setOnClickListener {
+            if (!ensureConnectedForDev()) return@setOnClickListener
+            val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+            val sampleText = "AirTether 测试剪贴板文本 ($timeStr) - 跨端剪贴板同步正常"
+            if (BleHotspotService.sendClipboardToPc(sampleText, openInBrowser = false)) {
+                Toast.makeText(this, "已发送默认测试文本到电脑剪贴板", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "电脑未订阅互联事件通道，发送失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnDevSimNotif.setOnClickListener {
+            if (!ensureConnectedForDev()) return@setOnClickListener
+            if (BleHotspotService.simulateNotification()) {
+                Toast.makeText(this, "已向电脑发送模拟手机通知", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "电脑未订阅互联事件通道，发送失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnDevSimFile.setOnClickListener {
+            if (!ensureConnectedForDev()) return@setOnClickListener
+            btnDevSimFile.isEnabled = false
+            lifecycleScope.launch {
+                try {
+                    val sampleUri = withContext(Dispatchers.IO) {
+                        val sampleFile = java.io.File(cacheDir, "airtether_sample_1024KB.txt")
+                        val targetBytes = 1024 * 1024
+                        val block = "AirTether 1024KB Sample File - BLE + LAN/Hotspot Fast Transfer Test!\n".toByteArray(Charsets.UTF_8)
+                        java.io.FileOutputStream(sampleFile).use { fos ->
+                            var remaining = targetBytes
+                            while (remaining > 0) {
+                                val toWrite = minOf(remaining, block.size)
+                                fos.write(block, 0, toWrite)
+                                remaining -= toWrite
+                            }
+                            fos.flush()
+                        }
+                        Uri.fromFile(sampleFile)
+                    }
+                    if (BleHotspotService.sendFileToPc(sampleUri)) {
+                        ServiceStateHolder.addLog("[开发者模式] 已生成并发送 1024KB 示例文件 (airtether_sample_1024KB.txt)")
+                        Toast.makeText(this@MainActivity, "已开始向电脑发送 1024KB 示例文件", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "发送示例文件失败", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (t: Throwable) {
+                    Toast.makeText(this@MainActivity, "生成示例文件失败: ${t.message}", Toast.LENGTH_SHORT).show()
+                } finally {
+                    btnDevSimFile.isEnabled = true
+                }
+            }
         }
 
         updateAuthAndModeUi()
@@ -575,6 +683,29 @@ class MainActivity : AppCompatActivity() {
         val versionName = getAppVersionName()
         sheetView.findViewById<TextView>(R.id.tvAboutVersionDetail).text =
             "版本 $versionName  ·  Android 跨端协同端"
+
+        var iconTapCount = 0
+        var lastTapMs = 0L
+        sheetView.findViewById<View>(R.id.cardAboutAppIcon).setOnClickListener {
+            if (isDeveloperModeEnabled()) {
+                Toast.makeText(this, "已处于开发者模式，请前往 设置 → 诊断 使用", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastTapMs > 2500L) {
+                iconTapCount = 0
+            }
+            lastTapMs = now
+            iconTapCount++
+            if (iconTapCount >= 5) {
+                iconTapCount = 0
+                setDeveloperModeEnabled(true)
+                ServiceStateHolder.addLog("已开启开发者模式")
+                Toast.makeText(this, "已开启开发者模式！请前往 设置 → 诊断 查看调试功能", Toast.LENGTH_LONG).show()
+            } else if (iconTapCount >= 2) {
+                Toast.makeText(this, "再点击 ${5 - iconTapCount} 次开启开发者模式", Toast.LENGTH_SHORT).show()
+            }
+        }
 
         sheetView.findViewById<View>(R.id.btnAboutGithub).setOnClickListener {
             val url = getString(R.string.about_github_url)

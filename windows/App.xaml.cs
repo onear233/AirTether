@@ -143,7 +143,7 @@ public partial class App : System.Windows.Application
 
         _client = new BleHotspotClient(_settings);
         _client.MessageLogged += msg => AppLogger.Log("BLE", msg);
-        AppLogger.Log("APP", $"AirTether 启动 (v1.1.0), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
+        AppLogger.Log("APP", $"AirTether 启动 (v1.2.0), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
         _callNotifier = new IncomingCallNotifier(_client);
         _wifiConnector = new WifiAutoConnector();
         _proximityLock = new ProximityLockService(_client, _settings);
@@ -614,6 +614,17 @@ public partial class App : System.Windows.Application
                         bool ok = root.TryGetProperty("ok", out var okP) && okP.GetBoolean();
                         string msg = root.TryGetProperty("msg", out var mP) ? mP.GetString() ?? "" : "";
                         _fileTransfer.OnPhoneTransferAck(ok, msg);
+                        break;
+                    }
+                case "dev_far_away":
+                    {
+                        short simRssi = root.TryGetProperty("rssi", out var rp) ? (short)rp.GetInt32() : (short)-98;
+                        _proximityLock?.SimulateFarAway(simRssi);
+                        _callNotifier.ShowFileTransferToast(
+                            "模拟手机已走远",
+                            _settings.EnableProximityLock
+                                ? $"已收到远离信号 ({simRssi} dBm)，即将触发锁屏"
+                                : $"已收到远离信号 ({simRssi} dBm)，如需锁屏请在设置中开启离开自动锁屏");
                         break;
                     }
                 case "peer_caps":

@@ -21,9 +21,12 @@
         android:orientation="horizontal">
 
         <com.google.android.material.card.MaterialCardView
+            android:id="@+id/cardAboutAppIcon"
             android:layout_width="56dp"
             android:layout_height="56dp"
             android:layout_marginEnd="14dp"
+            android:clickable="true"
+            android:focusable="true"
             app:cardCornerRadius="15dp"
             app:cardElevation="0dp"
             app:strokeWidth="0dp">
@@ -55,7 +58,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="版本 1.1.0  ·  Android 跨端协同端"
+                android:text="版本 1.2.0  ·  Android 跨端协同端"
                 android:textColor="@color/text_secondary"
                 android:textSize="12.5sp" />
         </LinearLayout>

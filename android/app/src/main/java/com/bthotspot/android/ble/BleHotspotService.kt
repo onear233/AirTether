@@ -84,6 +84,7 @@ class BleHotspotService : Service() {
 
         fun sendClipboardToPc(text: String, openInBrowser: Boolean = false): Boolean {
             val svc = activeInstance ?: return false
+            if (svc.airTetherClients.isEmpty()) return false
             val trimmed = text.trim().take(1200)
             if (trimmed.isBlank()) return false
             val json = JSONObject().apply {
@@ -91,14 +92,47 @@ class BleHotspotService : Service() {
                 put("text", trimmed)
                 put("open", openInBrowser)
             }.toString()
-            svc.sendEventJsonToPc(json)
+            if (!svc.sendEventJsonToPc(json)) return false
             ServiceStateHolder.addLog("已发送剪贴板到电脑 (${trimmed.length} 字符)")
             return true
         }
 
         fun sendFileToPc(uri: Uri): Boolean {
             val svc = activeInstance ?: return false
+            if (svc.airTetherClients.isEmpty()) return false
             svc.enqueueOutgoingFileTransfers(listOf(uri))
+            return true
+        }
+
+        fun simulateIncomingCall(): Boolean {
+            val svc = activeInstance ?: return false
+            return svc.triggerSimulatedIncomingCall()
+        }
+
+        fun simulateFarAway(): Boolean {
+            val svc = activeInstance ?: return false
+            val json = JSONObject().apply {
+                put("t", "dev_far_away")
+                put("rssi", -98)
+            }.toString()
+            if (!svc.sendEventJsonToPc(json)) return false
+            ServiceStateHolder.addLog("[开发者模式] 已向电脑发送模拟远离信号 (-98 dBm)")
+            return true
+        }
+
+        fun simulateNotification(): Boolean {
+            val svc = activeInstance ?: return false
+            val timeStr = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date())
+            val json = JSONObject().apply {
+                put("t", "notif")
+                put("key", "dev_sim_${System.currentTimeMillis()}")
+                put("pkg", svc.packageName)
+                put("app", "AirTether 测试通知")
+                put("title", "模拟手机通知")
+                put("text", "这是一条来自手机端开发者模式的测试通知 ($timeStr)")
+            }.toString()
+            if (!svc.sendEventJsonToPc(json)) return false
+            ServiceStateHolder.addLog("[开发者模式] 已向电脑发送模拟手机通知")
             return true
         }
 
@@ -130,10 +164,12 @@ class BleHotspotService : Service() {
     private var eventUpCharacteristic: BluetoothGattCharacteristic? = null
 
     private val connectedDevices = ConcurrentHashMap<String, BluetoothDevice>()
+    private val airTetherClients = ConcurrentHashMap<String, BluetoothDevice>()
     private val subscribedDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val subscribedCallDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val subscribedEventDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val deviceMtu = ConcurrentHashMap<String, Int>()
+    private var simCallResetJob: Job? = null
 
     private val gattNotifyMutex = Mutex()
     private val pendingNotifyAck = ConcurrentHashMap<String, CompletableDeferred<Int>>()
@@ -200,7 +236,7 @@ class BleHotspotService : Service() {
                     startForegroundWithNotification("正在处理分享任务...")
                 }
                 val uris = extractSharedUrisFromIntent(intent)
-                if (uris.isNotEmpty() && isServiceInitialized && connectedDevices.isNotEmpty()) {
+                if (uris.isNotEmpty() && isServiceInitialized && airTetherClients.isNotEmpty()) {
                     enqueueOutgoingFileTransfers(uris)
                 } else if (uris.isNotEmpty()) {
                     ServiceStateHolder.addLog("收到系统分享文件，但当前未连接电脑")
@@ -436,11 +472,55 @@ class BleHotspotService : Service() {
     }
 
     private fun refreshNotificationText() {
-        val count = connectedDevices.size
+        val count = airTetherClients.size
         val st = phoneStateMonitor.status.value
         val hsText = if (st.hotspotEnabled) "热点已开启" else "热点已关闭"
         val connText = if (count > 0) "已连接 $count 台电脑" else "等待电脑连接"
         updateNotification("$connText · $hsText · ${st.networkType.label}")
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun markAirTetherClientActive(device: BluetoothDevice) {
+        val addr = device.address
+        connectedDevices[addr] = device
+        val isNewClient = airTetherClients.putIfAbsent(addr, device) == null
+        if (isNewClient) {
+            val name = runCatching { device.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: addr
+            ServiceStateHolder.setConnectedCount(airTetherClients.size)
+            ServiceStateHolder.addLog("电脑已连接: $name ($addr)")
+            refreshNotificationText()
+            requestQuickTileRefresh()
+        }
+    }
+
+    private fun removeAirTetherClient(addr: String, reason: String? = null) {
+        val removed = airTetherClients.remove(addr)
+        ServiceStateHolder.setConnectedCount(airTetherClients.size)
+        if (removed != null) {
+            if (!reason.isNullOrBlank()) {
+                ServiceStateHolder.addLog(reason)
+            }
+            refreshNotificationText()
+            requestQuickTileRefresh()
+        }
+    }
+
+    private fun triggerSimulatedIncomingCall(): Boolean {
+        if (subscribedCallDevices.isEmpty()) return false
+        simCallResetJob?.cancel()
+        val simCall = BleProtocol.CallInfo(
+            state = BleProtocol.CallState.RINGING,
+            phoneNumber = "13800138000",
+            contactName = "AirTether 测试来电"
+        )
+        notifyAllCallSubscribed(simCall)
+        ServiceStateHolder.addLog("[开发者模式] 已向电脑发送模拟来电 (13800138000)")
+        simCallResetJob = serviceScope.launch {
+            delay(12_000L)
+            notifyAllCallSubscribed(BleProtocol.CallInfo(state = BleProtocol.CallState.IDLE))
+            ServiceStateHolder.addLog("[开发者模式] 模拟来电已自动结束")
+        }
+        return true
     }
 
     @SuppressLint("MissingPermission")
@@ -580,7 +660,7 @@ class BleHotspotService : Service() {
         if (fastReconnect) {
             advDowngradeJob = serviceScope.launch {
                 delay(45_000)
-                if (isServiceInitialized && connectedDevices.isEmpty() && bluetoothAdapter?.isEnabled == true) {
+                if (isServiceInitialized && airTetherClients.isEmpty() && bluetoothAdapter?.isEnabled == true) {
                     startAdvertisingInternal(fastReconnect = false)
                 }
             }
@@ -606,7 +686,10 @@ class BleHotspotService : Service() {
         }
         runCatching { gattServer?.close() }
         gattServer = null
+        simCallResetJob?.cancel()
+        simCallResetJob = null
         connectedDevices.clear()
+        airTetherClients.clear()
         subscribedDevices.clear()
         subscribedCallDevices.clear()
         subscribedEventDevices.clear()
@@ -702,11 +785,9 @@ class BleHotspotService : Service() {
             val addr = device.address
             val name = runCatching { device.name }.getOrNull() ?: addr
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                // Only record raw GATT transport link; count as an AirTether PC client once it
+                // subscribes/interacts with our AirTether GATT service (avoids counting watches/earbuds/OS links).
                 connectedDevices[addr] = device
-                ServiceStateHolder.setConnectedCount(connectedDevices.size)
-                ServiceStateHolder.addLog("电脑已连接: $name ($addr)")
-                refreshNotificationText()
-                requestQuickTileRefresh()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 connectedDevices.remove(addr)
                 subscribedDevices.remove(addr)
@@ -714,11 +795,11 @@ class BleHotspotService : Service() {
                 subscribedEventDevices.remove(addr)
                 deviceMtu.remove(addr)
                 pendingNotifyAck.remove(addr)?.complete(BluetoothGatt.GATT_FAILURE)
-                ServiceStateHolder.setConnectedCount(connectedDevices.size)
-                ServiceStateHolder.addLog("电脑已断开: $name ($addr, status=$status)，快速恢复广播")
-                refreshNotificationText()
-                requestQuickTileRefresh()
-                scheduleRestartAdvertising()
+                val wasAirTetherClient = airTetherClients.containsKey(addr)
+                removeAirTetherClient(addr, "电脑已断开: $name ($addr, status=$status)，快速恢复广播")
+                if (wasAirTetherClient) {
+                    scheduleRestartAdvertising()
+                }
             }
         }
 
@@ -740,12 +821,14 @@ class BleHotspotService : Service() {
         ) {
             when (characteristic.uuid) {
                 BleProtocol.STATUS_CHAR_UUID -> {
+                    markAirTetherClientActive(device)
                     val mtu = deviceMtu[device.address] ?: 512
                     val full = BleProtocol.encodeStatus(phoneStateMonitor.status.value, mtu.coerceAtLeast(64))
                     val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice)
                 }
                 BleProtocol.CALL_CHAR_UUID -> {
+                    markAirTetherClientActive(device)
                     val mtu = deviceMtu[device.address] ?: 512
                     val full = BleProtocol.encodeCallInfo(phoneStateMonitor.callInfo.value, mtu.coerceAtLeast(64))
                     val slice = if (offset >= full.size) ByteArray(0) else full.copyOfRange(offset, full.size)
@@ -801,6 +884,7 @@ class BleHotspotService : Service() {
                 }
                 if (enable) {
                     map[device.address] = device
+                    markAirTetherClientActive(device)
                     if (charUuid == BleProtocol.STATUS_CHAR_UUID) {
                         lastNotifiedStatus = null
                     }
@@ -812,6 +896,13 @@ class BleHotspotService : Service() {
                     ServiceStateHolder.addLog("电脑已订阅$label: ${device.address}")
                 } else {
                     map.remove(device.address)
+                    val stillSubscribed = subscribedDevices.containsKey(device.address) ||
+                        subscribedCallDevices.containsKey(device.address) ||
+                        subscribedEventDevices.containsKey(device.address)
+                    if (!stillSubscribed) {
+                        removeAirTetherClient(device.address, "电脑已取消订阅并断开: ${device.address}")
+                        scheduleRestartAdvertising()
+                    }
                 }
                 if (responseNeeded) {
                     gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
@@ -859,6 +950,7 @@ class BleHotspotService : Service() {
         ) {
             when (characteristic.uuid) {
                 BleProtocol.COMMAND_CHAR_UUID -> {
+                    markAirTetherClientActive(device)
                     if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                     }
@@ -870,6 +962,7 @@ class BleHotspotService : Service() {
                     }
                 }
                 BleProtocol.EVENT_DOWN_CHAR_UUID -> {
+                    markAirTetherClientActive(device)
                     if (responseNeeded) {
                         gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
                     }
@@ -928,11 +1021,22 @@ class BleHotspotService : Service() {
                 }
                 BleProtocol.Command.CALL_REJECT -> {
                     ServiceStateHolder.addLog("收到远程指令: 拒接来电 ($fromAddress)")
+                    if (simCallResetJob?.isActive == true) {
+                        simCallResetJob?.cancel()
+                        simCallResetJob = null
+                        notifyAllCallSubscribed(BleProtocol.CallInfo(state = BleProtocol.CallState.IDLE))
+                        ServiceStateHolder.addLog("[开发者模式] 已响应电脑拒接，结束模拟来电")
+                        return@launch
+                    }
                     val res = hotspotController.rejectIncomingCall()
                     ServiceStateHolder.addLog(if (res.success) "已拒接来电" else "拒接失败: ${res.error}")
                 }
                 BleProtocol.Command.CALL_SILENCE -> {
                     ServiceStateHolder.addLog("收到远程指令: 来电静音 ($fromAddress)")
+                    if (simCallResetJob?.isActive == true) {
+                        ServiceStateHolder.addLog("[开发者模式] 已收到电脑静音模拟来电")
+                        return@launch
+                    }
                     val res = hotspotController.silenceIncomingCall()
                     ServiceStateHolder.addLog(if (res.success) "已静音来电铃声" else "静音失败: ${res.error}")
                 }
@@ -963,10 +1067,10 @@ class BleHotspotService : Service() {
         sendEventJsonToPc(json)
     }
 
-    fun sendEventJsonToPc(json: String) {
-        val server = gattServer ?: return
-        val char = eventUpCharacteristic ?: return
-        if (subscribedEventDevices.isEmpty()) return
+    fun sendEventJsonToPc(json: String): Boolean {
+        val server = gattServer ?: return false
+        val char = eventUpCharacteristic ?: return false
+        if (subscribedEventDevices.isEmpty()) return false
 
         serviceScope.launch(Dispatchers.IO) {
             for ((address, device) in subscribedEventDevices) {
@@ -979,6 +1083,7 @@ class BleHotspotService : Service() {
                 }
             }
         }
+        return true
     }
 
     private fun extractSharedUrisFromIntent(intent: Intent): List<Uri> {

@@ -348,13 +348,22 @@ class FileTransferManager(
     private fun queryFileMeta(uri: Uri): Pair<String, Long> {
         var name = ""
         var size = -1L
-        runCatching {
-            appContext.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
-                    if (nameIdx >= 0) name = c.getString(nameIdx)?.trim().orEmpty()
-                    if (sizeIdx >= 0 && !c.isNull(sizeIdx)) size = c.getLong(sizeIdx)
+        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+            val f = File(uri.path!!)
+            if (f.exists()) {
+                name = f.name
+                size = f.length()
+            }
+        }
+        if (name.isBlank() || size < 0) {
+            runCatching {
+                appContext.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                        if (nameIdx >= 0 && name.isBlank()) name = c.getString(nameIdx)?.trim().orEmpty()
+                        if (sizeIdx >= 0 && !c.isNull(sizeIdx) && size < 0) size = c.getLong(sizeIdx)
+                    }
                 }
             }
         }

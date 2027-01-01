@@ -744,7 +744,7 @@ public partial class FlyoutWindow : FluentWindow
 
         if (connected && st.BatteryPercent >= 0)
         {
-            IconBattery.Symbol = st.IsCharging ? SymbolRegular.BatteryCharge20 : SymbolRegular.Battery520;
+            IconBattery.Symbol = ResolveBatteryIcon(st.BatteryPercent, st.IsCharging);
             TbBattery.Text = st.IsCharging ? $"充电 {st.BatteryPercent}%" : $"{st.BatteryPercent}%";
             BdBattery.Visibility = Visibility.Visible;
         }
@@ -839,6 +839,26 @@ public partial class FlyoutWindow : FluentWindow
         {
             BdFooterNote.Visibility = Visibility.Collapsed;
         }
+    }
+
+    private static SymbolRegular ResolveBatteryIcon(int percent, bool isCharging)
+    {
+        if (isCharging) return SymbolRegular.BatteryCharge20;
+        int level = (int)Math.Round(Math.Clamp(percent, 0, 100) / 10.0);
+        return level switch
+        {
+            <= 0 => SymbolRegular.Battery020,
+            1 => SymbolRegular.Battery120,
+            2 => SymbolRegular.Battery220,
+            3 => SymbolRegular.Battery320,
+            4 => SymbolRegular.Battery420,
+            5 => SymbolRegular.Battery520,
+            6 => SymbolRegular.Battery620,
+            7 => SymbolRegular.Battery720,
+            8 => SymbolRegular.Battery820,
+            9 => SymbolRegular.Battery920,
+            _ => SymbolRegular.Battery1020
+        };
     }
 
     private void ApplyHotspotTileStyle(

@@ -44,6 +44,29 @@ public sealed class ProximityLockService : IDisposable
         UpdateMonitoringState();
     }
 
+    public void SimulateFarAway(short simulatedRssi = -98)
+    {
+        _latestRssi = simulatedRssi;
+        _latestRssiUtc = DateTime.UtcNow;
+        AppLogger.Log("PROX", $"收到手机端模拟远离信号 ({simulatedRssi} dBm), EnableProximityLock={_settings.EnableProximityLock}");
+        if (_settings.EnableProximityLock)
+        {
+            _armed = false;
+            _outOfRangeSinceUtc = null;
+            UpdateMonitoringState();
+            StatusChanged?.Invoke("模拟远离：正在锁定电脑...");
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(1200).ConfigureAwait(false);
+                LockWorkStation();
+            });
+        }
+        else
+        {
+            StatusChanged?.Invoke($"收到手机模拟远离信号 ({simulatedRssi} dBm，未开启离开自动锁屏)");
+        }
+    }
+
     private void OnClientStateChanged()
     {
         if (_client.ConnectionState == BleConnectionState.Connected)

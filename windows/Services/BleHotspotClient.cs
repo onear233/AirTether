@@ -1631,7 +1631,7 @@ public sealed class BleHotspotClient : IDisposable
                 }
                 if (chunks.Count > 1)
                 {
-                    await Task.Delay(20).ConfigureAwait(false);
+                    await Task.Delay(8).ConfigureAwait(false);
                 }
             }
             session.LastStatusActivityUtc = DateTime.UtcNow;

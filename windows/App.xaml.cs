@@ -38,6 +38,7 @@ public partial class App : System.Windows.Application
     private BleHotspotClient? _client;
     private IncomingCallNotifier? _callNotifier;
     private WifiAutoConnector? _wifiConnector;
+    private WifiDirectApService? _wifiDirectAp;
     private ProximityLockService? _proximityLock;
     private BatteryAlertService? _batteryAlert;
     private FileTransferService? _fileTransfer;
@@ -144,12 +145,13 @@ public partial class App : System.Windows.Application
 
         _client = new BleHotspotClient(_settings);
         _client.MessageLogged += msg => AppLogger.Log("BLE", msg);
-        AppLogger.Log("APP", $"AirTether 启动 (v1.3.1), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
+        AppLogger.Log("APP", $"AirTether 启动 (v1.4.0), LastDevice={_settings.LastDeviceName} ({_settings.LastDeviceAddress})");
         _callNotifier = new IncomingCallNotifier(_client);
         _wifiConnector = new WifiAutoConnector();
+        _wifiDirectAp = new WifiDirectApService();
         _proximityLock = new ProximityLockService(_client, _settings);
         _batteryAlert = new BatteryAlertService(_settings, _callNotifier);
-        _fileTransfer = new FileTransferService(_client, _settings, _wifiConnector, _callNotifier, ResolveTargetSsid);
+        _fileTransfer = new FileTransferService(_client, _settings, _wifiConnector, _wifiDirectAp, _callNotifier, ResolveTargetSsid);
 
         _flyout = new FlyoutWindow(
             _client,
@@ -167,6 +169,11 @@ public partial class App : System.Windows.Application
         _wifiConnector.StatusChanged += msg =>
         {
             AppLogger.Log("WIFI", msg);
+            _flyout.SetWifiStatusMessage(msg);
+        };
+        _wifiDirectAp.StatusChanged += msg =>
+        {
+            AppLogger.Log("P2P", msg);
             _flyout.SetWifiStatusMessage(msg);
         };
         _proximityLock.StatusChanged += msg =>
@@ -610,17 +617,19 @@ public partial class App : System.Windows.Application
                     }
                 case "xfer_ready":
                     {
+                        string xferId = root.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
                         string ip = root.TryGetProperty("ip", out var ipP) ? ipP.GetString() ?? "" : "";
                         int port = root.TryGetProperty("port", out var ptP) ? ptP.GetInt32() : 0;
                         string token = root.TryGetProperty("token", out var tkP) ? tkP.GetString() ?? "" : "";
                         string name = root.TryGetProperty("name", out var nmP) ? nmP.GetString() ?? "file.bin" : "file.bin";
                         long size = root.TryGetProperty("size", out var szP) ? szP.GetInt64() : -1;
                         bool needHotspot = root.TryGetProperty("needHotspot", out var nhP) && nhP.GetBoolean();
+                        bool isP2p = root.TryGetProperty("p2p", out var p2pP) && p2pP.GetBoolean();
                         if (!string.IsNullOrWhiteSpace(ip) && port > 0 && !string.IsNullOrWhiteSpace(token))
                         {
                             string? sourceSsid = _client.GetConnectedDevicesSnapshot()
                                 .FirstOrDefault(d => d.Address == sourceAddress).Status?.Ssid;
-                            _fileTransfer.HandleIncomingTransferOffer(ip, port, token, name, size, needHotspot, sourceAddress, sourceSsid);
+                            _fileTransfer.HandleIncomingTransferOffer(ip, port, token, name, size, needHotspot, sourceAddress, sourceSsid, isP2p, xferId);
                         }
                         break;
                     }
@@ -629,6 +638,40 @@ public partial class App : System.Windows.Application
                         bool ok = root.TryGetProperty("ok", out var okP) && okP.GetBoolean();
                         string msg = root.TryGetProperty("msg", out var mP) ? mP.GetString() ?? "" : "";
                         _fileTransfer.OnPhoneTransferAck(ok, msg);
+                        break;
+                    }
+                case "xfer_need_p2p":
+                    {
+                        string id = root.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                        _fileTransfer.OnPhoneNeedP2pUpgrade(sourceAddress, id);
+                        break;
+                    }
+                case "p2p_req":
+                    {
+                        string id = root.TryGetProperty("id", out var idP) ? idP.GetString() ?? "" : "";
+                        _fileTransfer.HandlePhoneP2pApRequest(sourceAddress, id);
+                        break;
+                    }
+                case "p2p_push_ready":
+                    {
+                        string ip = root.TryGetProperty("ip", out var ipP) ? ipP.GetString() ?? "" : "";
+                        int port = root.TryGetProperty("port", out var ptP) ? ptP.GetInt32() : 0;
+                        string token = root.TryGetProperty("token", out var tkP) ? tkP.GetString() ?? "" : "";
+                        _fileTransfer.OnPhoneP2pPushResponse(true, ip, port, token, "");
+                        break;
+                    }
+                case "p2p_push_failed":
+                    {
+                        string msg = root.TryGetProperty("msg", out var mP) ? mP.GetString() ?? "" : "";
+                        _fileTransfer.OnPhoneP2pPushResponse(false, "", 0, "", msg);
+                        break;
+                    }
+                case "bx_s":
+                case "bx_d":
+                case "bx_e":
+                case "bx_ack":
+                    {
+                        _fileTransfer.HandleBleInlineEvent(sourceAddress, type, root);
                         break;
                     }
                 case "dev_far_away":
@@ -1065,6 +1108,9 @@ public partial class App : System.Windows.Application
 
         _fileTransfer?.Dispose();
         _fileTransfer = null;
+
+        _wifiDirectAp?.Dispose();
+        _wifiDirectAp = null;
 
         try { _ipcCts?.Cancel(); } catch { }
         try { _ipcCts?.Dispose(); } catch { }

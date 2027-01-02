@@ -227,12 +227,15 @@ class OnboardingActivity : AppCompatActivity() {
     private fun setupViewPager() {
         vpOnboarding.adapter = OnboardingPagerAdapter()
         vpOnboarding.offscreenPageLimit = PAGE_COUNT
+        (vpOnboarding.getChildAt(0) as? ViewGroup)?.apply {
+            clipChildren = false
+            clipToPadding = false
+        }
         vpOnboarding.setPageTransformer { page, position ->
             val absPos = abs(position)
             page.alpha = (1f - absPos * 0.30f).coerceIn(0.60f, 1f)
-            val scale = (0.96f + (1f - absPos) * 0.04f).coerceIn(0.96f, 1f)
-            page.scaleX = scale
-            page.scaleY = scale
+            page.scaleX = 1f
+            page.scaleY = 1f
             page.translationX = 0f
         }
 
@@ -266,7 +269,9 @@ class OnboardingActivity : AppCompatActivity() {
         if (position < 0 || position >= PAGE_COUNT - 1) return
         val pageView = pageHolders[position] ?: return
         val container = ((pageView as? ViewGroup)?.getChildAt(0) as? ViewGroup) ?: return
-        val offsetPx = (if (fromRight) 44f else -32f) * resources.displayMetrics.density
+        container.clipChildren = false
+        container.clipToPadding = false
+        val offsetPx = (if (fromRight) 64f else -48f) * resources.displayMetrics.density
 
         var visibleIndex = 0
         for (i in 0 until container.childCount) {
@@ -354,14 +359,20 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun bluetoothPermissions(): Array<String> {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            arrayOf(
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> arrayOf(
                 Manifest.permission.BLUETOOTH_ADVERTISE,
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_SCAN
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.NEARBY_WIFI_DEVICES
             )
-        } else {
-            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> arrayOf(
+                Manifest.permission.BLUETOOTH_ADVERTISE,
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN,
+                Manifest.permission.ACCESS_FINE_LOCATION
+            )
+            else -> arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
         }
     }
 

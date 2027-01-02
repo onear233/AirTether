@@ -375,7 +375,7 @@
                             android:paddingTop="4dp"
                             android:paddingEnd="10dp"
                             android:paddingBottom="4dp"
-                            android:text="v1.3.1"
+                            android:text="v1.4.0"
                             android:textColor="@color/status_neutral"
                             android:textSize="11.5sp"
                             android:textStyle="bold" />

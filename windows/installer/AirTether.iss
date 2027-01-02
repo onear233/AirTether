@@ -2,7 +2,7 @@
 ; 通常由 windows\pack.ps1 自动传入版本号与路径，也可直接用 ISCC.exe 编译
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.1"
+  #define MyAppVersion "1.4.0"
 #endif
 
 #ifndef MyPublishDir

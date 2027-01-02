@@ -455,7 +455,7 @@
                                     <ui:TextBlock Text="AirTether"
                                                   FontTypography="Subtitle"
                                                   FontWeight="SemiBold"/>
-                                    <ui:TextBlock Text="版本 1.3.1  ·  Windows 11 Fluent 桌面协同端"
+                                    <ui:TextBlock Text="版本 1.4.0  ·  Windows 11 Fluent 桌面协同端"
                                                   Foreground="{DynamicResource TextFillColorSecondaryBrush}"
                                                   FontSize="12.5"
                                                   Margin="0,3,0,0"/>
@@ -489,7 +489,7 @@
                 BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
                 Background="Transparent"
                 Padding="20,10">
-            <ui:TextBlock Text="所有更改均自动即时保存  ·  AirTether v1.3.1"
+            <ui:TextBlock Text="所有更改均自动即时保存  ·  AirTether v1.4.0"
                           Foreground="{DynamicResource TextFillColorTertiaryBrush}"
                           FontSize="12"
                           VerticalAlignment="Center"/>

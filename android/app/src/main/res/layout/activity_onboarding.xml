@@ -5,6 +5,8 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/page_bg"
+    android:clipChildren="false"
+    android:clipToPadding="false"
     android:orientation="vertical">
 
     <!-- Top Expressive Progress Bar (Morphing Pill Dots) -->
@@ -51,7 +53,9 @@
         android:id="@+id/vpOnboarding"
         android:layout_width="match_parent"
         android:layout_height="0dp"
-        android:layout_weight="1" />
+        android:layout_weight="1"
+        android:clipChildren="false"
+        android:clipToPadding="false" />
 
     <!-- Bottom Expressive Navigation Bar -->
     <LinearLayout

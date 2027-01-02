@@ -865,7 +865,7 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         cardMetric.visibility = View.GONE
                     }
-                    tvBody.text = "通过低功耗蓝牙自动协商局域网或便携式热点传输通道，支持手机与电脑双向无网高速互传任意文件。\n\n• 手机端：点击下方按钮、在通知栏点“发文件”、在控制中心使用“AirTether 互传”，或在任意应用分享菜单选择“使用 AirTether 发送到电脑”\n• 电脑端：拖入托盘面板或右键文件选择“使用AirTether发送到手机”"
+                    tvBody.text = "三级智能无网快传：同局域网 Wi-Fi 优先秒传；无网时 ≤200KB 小文件走 BLE 直接传输，大文件通过 Windows Wi-Fi Direct 虚拟直连通道免 Root/不断网高速互传（并自动保活 60 秒以支持连续秒传），必要时自动回退至便携式热点。\n\n• 手机端：点击下方按钮、通知栏“发文件”、控制中心瓷贴或任意应用分享菜单\n• 电脑端：拖入托盘面板或右键文件“使用AirTether发送到手机”"
                     btnPrimary.visibility = View.VISIBLE
                     btnPrimary.text = "选择文件发送到电脑"
                 }
@@ -984,8 +984,8 @@ class MainActivity : AppCompatActivity() {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName ?: "1.3.1"
-        }.getOrDefault("1.3.1")
+            info.versionName ?: "1.4.0"
+        }.getOrDefault("1.4.0")
     }
 
     private fun renderTelemetryIntoDiagnostics(st: BleProtocol.HotspotStatus) {
@@ -2194,11 +2194,15 @@ class MainActivity : AppCompatActivity() {
             list.add(Manifest.permission.BLUETOOTH_ADVERTISE)
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
             list.add(Manifest.permission.BLUETOOTH_SCAN)
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                list.add(Manifest.permission.ACCESS_FINE_LOCATION)
+            }
         } else {
             list.add(Manifest.permission.ACCESS_FINE_LOCATION)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             list.add(Manifest.permission.POST_NOTIFICATIONS)
+            list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
         }
         return list
     }

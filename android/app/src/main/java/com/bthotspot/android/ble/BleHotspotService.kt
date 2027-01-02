@@ -35,6 +35,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.ParcelUuid
 import android.service.quicksettings.TileService
+import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.bthotspot.android.MainActivity
@@ -49,6 +50,10 @@ import com.bthotspot.android.notification.NotificationMirrorPrefs
 import com.bthotspot.android.protocol.BleFrameCodec
 import com.bthotspot.android.protocol.BleProtocol
 import com.bthotspot.android.transfer.FileTransferManager
+import com.bthotspot.android.transfer.WifiDirectClientManager
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.util.UUID
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -164,6 +169,7 @@ class BleHotspotService : Service() {
     private lateinit var hotspotController: HotspotController
     private lateinit var phoneStateMonitor: PhoneStateMonitor
     private lateinit var fileTransferManager: FileTransferManager
+    private lateinit var wifiDirectClient: WifiDirectClientManager
     private lateinit var findPhoneManager: FindPhoneManager
 
     private val frameCodec = BleFrameCodec()
@@ -189,9 +195,30 @@ class BleHotspotService : Service() {
     private val pendingNotifyAck = ConcurrentHashMap<String, CompletableDeferred<Int>>()
     private val outgoingFileQueue = ArrayDeque<Uri>()
     private var outgoingQueueJob: Job? = null
-    private var pendingOutgoingAck: CompletableDeferred<Unit>? = null
+    private var pendingOutgoingAck: CompletableDeferred<String>? = null
     private val pendingOutgoingRemainingAcks = AtomicInteger(0)
+    private var pendingP2pApResponse: CompletableDeferred<P2pApReply>? = null
+    private var pendingBleInlineAck: CompletableDeferred<Boolean>? = null
+    private val incomingBleInlineSessions = ConcurrentHashMap<String, IncomingBleInlineSession>()
     private var advDowngradeJob: Job? = null
+
+    private data class P2pApReply(
+        val id: String,
+        val ok: Boolean,
+        val ssid: String,
+        val pwd: String,
+        val ip: String
+    )
+
+    private class IncomingBleInlineSession(
+        val id: String,
+        val fromAddress: String,
+        val fileName: String,
+        val totalSize: Long,
+        val totalBlocks: Int,
+        val buffer: ByteArrayOutputStream = ByteArrayOutputStream(),
+        var receivedBlocks: Int = 0
+    )
 
     private var isAdvertisingStarted = false
     private var isServiceInitialized = false
@@ -226,6 +253,7 @@ class BleHotspotService : Service() {
         hotspotController = HotspotController(this)
         phoneStateMonitor = PhoneStateMonitor(this, hotspotController)
         fileTransferManager = FileTransferManager(this, hotspotController)
+        wifiDirectClient = WifiDirectClientManager(this, serviceScope)
         findPhoneManager = FindPhoneManager(this, serviceScope) { ringing ->
             onFindPhoneStateChanged(ringing)
         }
@@ -296,11 +324,18 @@ class BleHotspotService : Service() {
         AirTetherNotificationListener.onMirrorJsonReady = null
         outgoingQueueJob?.cancel()
         outgoingQueueJob = null
-        pendingOutgoingAck?.complete(Unit)
+        pendingOutgoingAck?.complete("cancelled")
         pendingOutgoingAck = null
+        pendingP2pApResponse?.complete(P2pApReply("", false, "", "", ""))
+        pendingP2pApResponse = null
+        pendingBleInlineAck?.complete(false)
+        pendingBleInlineAck = null
+        incomingBleInlineSessions.clear()
         outgoingFileQueue.clear()
         findPhoneManager.stopRinging()
         fileTransferManager.stopServer()
+        fileTransferManager.stopUploadServer()
+        wifiDirectClient.disconnect()
         unregisterBluetoothStateReceiver()
         stopBleServerAndAdvertising()
         phoneStateMonitor.stop()
@@ -1225,6 +1260,92 @@ class BleHotspotService : Service() {
         return uris.toList()
     }
 
+    private suspend fun sendEventJsonAwait(json: String, targetAddress: String): Boolean {
+        val server = gattServer ?: return false
+        val char = eventUpCharacteristic ?: return false
+        val device = subscribedEventDevices[targetAddress] ?: return false
+        val mtu = deviceMtu[targetAddress] ?: 23
+        val maxChunk = (mtu - 3).coerceIn(20, 200)
+        val chunks = frameCodec.encode(json, maxChunk)
+        if (chunks.isEmpty()) return false
+        return withContext(Dispatchers.IO) {
+            for (chunk in chunks) {
+                if (!notifyDeviceSerialized(server, device, char, chunk)) {
+                    return@withContext false
+                }
+            }
+            true
+        }
+    }
+
+    private suspend fun sendSmallFileViaBle(uri: Uri, targets: List<String>): Boolean {
+        val (fileName, _) = fileTransferManager.queryFileMeta(uri)
+        val data = withContext(Dispatchers.IO) { fileTransferManager.readSmallFileBytes(uri) } ?: return false
+        val id = UUID.randomUUID().toString().replace("-", "").take(8)
+        val blockSize = FileTransferManager.BLE_INLINE_BLOCK_BYTES
+        val totalBlocks = ((data.size + blockSize - 1) / blockSize).coerceAtLeast(1)
+
+        ServiceStateHolder.addLog("小文件 (${data.size} B) 通过 BLE 直传发送: $fileName")
+        ServiceStateHolder.setTransferState(
+            TransferUiState(active = true, title = "BLE 直传: $fileName", detail = "0%", progress = 0, indeterminate = false)
+        )
+
+        var anyOk = false
+        for (addr in targets) {
+            val startJson = JSONObject().apply {
+                put("t", "bx_s")
+                put("id", id)
+                put("name", fileName)
+                put("size", data.size)
+                put("n", totalBlocks)
+            }.toString()
+            if (!sendEventJsonAwait(startJson, addr)) continue
+
+            val ack = CompletableDeferred<Boolean>()
+            pendingBleInlineAck = ack
+
+            var sendOk = true
+            for (i in 0 until totalBlocks) {
+                val start = i * blockSize
+                val len = minOf(blockSize, data.size - start).coerceAtLeast(0)
+                val b64 = if (len > 0) Base64.encodeToString(data, start, len, Base64.NO_WRAP) else ""
+                val chunkJson = JSONObject().apply {
+                    put("t", "bx_d")
+                    put("id", id)
+                    put("i", i)
+                    put("b", b64)
+                }.toString()
+                if (!sendEventJsonAwait(chunkJson, addr)) {
+                    sendOk = false
+                    break
+                }
+                val pct = (((i + 1) * 100) / totalBlocks).coerceIn(0, 100)
+                ServiceStateHolder.setTransferState(
+                    TransferUiState(active = true, title = "BLE 直传: $fileName", detail = "$pct%", progress = pct, indeterminate = false)
+                )
+            }
+
+            if (sendOk) {
+                val endJson = JSONObject().apply {
+                    put("t", "bx_e")
+                    put("id", id)
+                }.toString()
+                sendEventJsonAwait(endJson, addr)
+                val confirmed = withTimeoutOrNull(25_000L) { ack.await() } == true
+                if (confirmed) anyOk = true
+            }
+            if (pendingBleInlineAck === ack) {
+                pendingBleInlineAck = null
+            }
+        }
+
+        ServiceStateHolder.setTransferState(TransferUiState(active = false))
+        if (anyOk) {
+            ServiceStateHolder.addLog("小文件 BLE 直传完成: $fileName")
+        }
+        return anyOk
+    }
+
     private fun enqueueOutgoingFileTransfers(uris: List<Uri>) {
         if (uris.isEmpty()) return
         serviceScope.launch {
@@ -1242,23 +1363,116 @@ class BleHotspotService : Service() {
                             ServiceStateHolder.addLog("当前已连接电脑均已关闭文件快传，跳过发送")
                             continue
                         }
-                        val transfer = fileTransferManager.startOutgoingFile(uri)
-                        if (transfer == null) {
-                            ServiceStateHolder.addLog("启动文件快传服务失败")
-                            continue
+
+                        val (fileName, fileSize) = fileTransferManager.queryFileMeta(uri)
+                        val xferId = UUID.randomUUID().toString().replace("-", "").take(8)
+                        var completed = false
+
+                        // Fast Path: reuse warm Wi-Fi Direct channel (within 65s keep-alive) for 0ms setup!
+                        val warmP2pIp = wifiDirectClient.getActiveP2pIp()
+                        if (!warmP2pIp.isNullOrBlank()) {
+                            val p2pTransfer = fileTransferManager.startOutgoingFile(
+                                uri = uri,
+                                preferredBindIp = warmP2pIp,
+                                allowAutoHotspot = false,
+                                xferId = xferId
+                            )
+                            if (p2pTransfer != null) {
+                                val res = awaitTransferAck(p2pTransfer.toJson(), eligibleTargets.size, 95_000L)
+                                if (res == "done") {
+                                    wifiDirectClient.touchKeepAlive()
+                                    completed = true
+                                }
+                            }
                         }
-                        phoneStateMonitor.refreshSnapshot()
-                        notifyAllSubscribed(phoneStateMonitor.status.value)
 
-                        val ack = CompletableDeferred<Unit>()
-                        pendingOutgoingAck = ack
-                        pendingOutgoingRemainingAcks.set(eligibleTargets.size)
-                        sendEventJsonToPc(transfer.toJson(), requiredFeature = DeviceFeature.FILE_TRANSFER)
+                        // Tier 1: Same-LAN fast direct HTTP probe (no hotspot auto-open yet)
+                        var needUpgrade = false
+                        if (!completed) {
+                            val lanTransfer = fileTransferManager.startOutgoingFile(
+                                uri = uri,
+                                preferredBindIp = null,
+                                allowAutoHotspot = false,
+                                xferId = xferId
+                            )
+                            if (lanTransfer != null) {
+                                phoneStateMonitor.refreshSnapshot()
+                                notifyAllSubscribed(phoneStateMonitor.status.value)
+                                val res = awaitTransferAck(lanTransfer.toJson(), eligibleTargets.size, 65_000L)
+                                if (res == "done") {
+                                    completed = true
+                                } else {
+                                    needUpgrade = true
+                                    fileTransferManager.stopServer()
+                                }
+                            } else {
+                                needUpgrade = true
+                            }
+                        }
 
-                        withTimeoutOrNull(125_000L) { ack.await() }
-                        pendingOutgoingRemainingAcks.set(0)
-                        if (pendingOutgoingAck === ack) {
-                            pendingOutgoingAck = null
+                        // Tier 2A: <= 200 KB BLE GATT direct inline transfer (zero Wi-Fi setup delay)
+                        if (!completed && needUpgrade && fileSize in 0..FileTransferManager.BLE_INLINE_MAX_BYTES) {
+                            completed = sendSmallFileViaBle(uri, eligibleTargets)
+                        }
+
+                        // Tier 2B: Windows Wi-Fi Direct Virtual AP + Android silent WifiP2pManager join
+                        if (!completed && needUpgrade && wifiDirectClient.isSupported()) {
+                            val primaryTarget = eligibleTargets.first()
+                            ServiceStateHolder.setTransferState(
+                                TransferUiState(active = true, title = "准备发送: $fileName", detail = "正在建立 Wi-Fi Direct 直连...", indeterminate = true)
+                            )
+                            val apReplyDeferred = CompletableDeferred<P2pApReply>()
+                            pendingP2pApResponse = apReplyDeferred
+                            val reqJson = JSONObject().apply {
+                                put("t", "p2p_req")
+                                put("id", xferId)
+                            }.toString()
+                            sendEventJsonToPc(reqJson, targetAddress = primaryTarget)
+
+                            val apReply = withTimeoutOrNull(12_000L) { apReplyDeferred.await() }
+                            if (pendingP2pApResponse === apReplyDeferred) pendingP2pApResponse = null
+
+                            if (apReply != null && apReply.ok && apReply.ssid.isNotBlank()) {
+                                val p2pIp = wifiDirectClient.connectToAp(apReply.ssid, apReply.pwd)
+                                if (!p2pIp.isNullOrBlank()) {
+                                    val p2pTransfer = fileTransferManager.startOutgoingFile(
+                                        uri = uri,
+                                        preferredBindIp = p2pIp,
+                                        allowAutoHotspot = false,
+                                        xferId = xferId
+                                    )
+                                    if (p2pTransfer != null) {
+                                        val res = awaitTransferAck(
+                                            p2pTransfer.toJson(),
+                                            1,
+                                            120_000L,
+                                            targetAddress = primaryTarget
+                                        )
+                                        if (res == "done") {
+                                            wifiDirectClient.touchKeepAlive()
+                                            completed = true
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Tier 3: Fallback to Phone Hotspot (if Shizuku / Root available)
+                        if (!completed) {
+                            val hsTransfer = fileTransferManager.startOutgoingFile(
+                                uri = uri,
+                                preferredBindIp = null,
+                                allowAutoHotspot = true,
+                                xferId = xferId
+                            )
+                            if (hsTransfer != null) {
+                                phoneStateMonitor.refreshSnapshot()
+                                notifyAllSubscribed(phoneStateMonitor.status.value)
+                                awaitTransferAck(hsTransfer.toJson(), eligibleTargets.size, 125_000L)
+                            } else {
+                                ServiceStateHolder.setTransferState(TransferUiState(active = false))
+                                ServiceStateHolder.addLog("发送文件失败 ($fileName)：局域网与 Wi-Fi Direct 不可用且无热点控制权限")
+                            }
                         }
                     }
                 } finally {
@@ -1268,6 +1482,28 @@ class BleHotspotService : Service() {
                 }
             }
         }
+    }
+
+    private suspend fun awaitTransferAck(
+        offerJson: String,
+        expectedAcks: Int,
+        timeoutMs: Long,
+        targetAddress: String? = null
+    ): String {
+        val ack = CompletableDeferred<String>()
+        pendingOutgoingAck = ack
+        pendingOutgoingRemainingAcks.set(expectedAcks.coerceAtLeast(1))
+        if (targetAddress != null) {
+            sendEventJsonToPc(offerJson, targetAddress = targetAddress)
+        } else {
+            sendEventJsonToPc(offerJson, requiredFeature = DeviceFeature.FILE_TRANSFER)
+        }
+        val res = withTimeoutOrNull(timeoutMs) { ack.await() } ?: "timeout"
+        pendingOutgoingRemainingAcks.set(0)
+        if (pendingOutgoingAck === ack) {
+            pendingOutgoingAck = null
+        }
+        return res
     }
 
     private fun handleIncomingEventJson(jsonStr: String, fromAddress: String) {
@@ -1308,10 +1544,159 @@ class BleHotspotService : Service() {
                         pendingOutgoingRemainingAcks.set(0)
                         val hasMore = outgoingFileQueue.isNotEmpty()
                         fileTransferManager.onTransferCompletedByPc(hasMoreQueued = hasMore)
-                        pendingOutgoingAck?.complete(Unit)
+                        pendingOutgoingAck?.complete("done")
                         phoneStateMonitor.refreshSnapshot()
                         notifyAllSubscribed(phoneStateMonitor.status.value)
                     }
+                }
+                "xfer_need_p2p" -> {
+                    ServiceStateHolder.addLog("电脑反馈局域网不可达，正在切换直连通道...")
+                    pendingOutgoingAck?.complete("upgrade")
+                }
+                "p2p_ap" -> {
+                    val reply = P2pApReply(
+                        id = obj.optString("id"),
+                        ok = obj.optBoolean("ok", false),
+                        ssid = obj.optString("ssid"),
+                        pwd = obj.optString("pwd"),
+                        ip = obj.optString("ip")
+                    )
+                    pendingP2pApResponse?.complete(reply)
+                }
+                "p2p_push_req" -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FILE_TRANSFER)) {
+                        val fail = JSONObject().apply {
+                            put("t", "p2p_push_failed")
+                            put("id", obj.optString("id"))
+                            put("msg", "手机已对该电脑关闭文件快传")
+                        }.toString()
+                        sendEventJsonToPc(fail, targetAddress = fromAddress)
+                        return@launch
+                    }
+                    val id = obj.optString("id")
+                    val ssid = obj.optString("ssid")
+                    val pwd = obj.optString("pwd")
+                    val name = obj.optString("name", "file.bin")
+                    val size = obj.optLong("size", -1L)
+                    val token = obj.optString("token")
+                    val p2pIp = wifiDirectClient.connectToAp(ssid, pwd)
+                    if (p2pIp.isNullOrBlank()) {
+                        val fail = JSONObject().apply {
+                            put("t", "p2p_push_failed")
+                            put("id", id)
+                            put("msg", "手机无法加入 Wi-Fi Direct 直连通道")
+                        }.toString()
+                        sendEventJsonToPc(fail, targetAddress = fromAddress)
+                        return@launch
+                    }
+                    val port = fileTransferManager.startIncomingUploadReceiver(
+                        bindIp = p2pIp,
+                        fileName = name,
+                        expectedSize = size,
+                        token = token
+                    ) { ok, info ->
+                        if (ok) wifiDirectClient.touchKeepAlive()
+                        postTransferNotification(
+                            if (ok) "已接收电脑文件" else "接收电脑文件失败",
+                            if (ok) "$name → $info" else "$name ($info)"
+                        )
+                        val ack = JSONObject().apply {
+                            put("t", "xfer_done")
+                            put("id", id)
+                            put("ok", ok)
+                            put("msg", info)
+                        }.toString()
+                        sendEventJsonToPc(ack, targetAddress = fromAddress)
+                    }
+                    if (port == null) {
+                        val fail = JSONObject().apply {
+                            put("t", "p2p_push_failed")
+                            put("id", id)
+                            put("msg", "手机启动 P2P 接收端口失败")
+                        }.toString()
+                        sendEventJsonToPc(fail, targetAddress = fromAddress)
+                        return@launch
+                    }
+                    val ready = JSONObject().apply {
+                        put("t", "p2p_push_ready")
+                        put("id", id)
+                        put("ip", p2pIp)
+                        put("port", port)
+                        put("token", token)
+                    }.toString()
+                    sendEventJsonToPc(ready, targetAddress = fromAddress)
+                }
+                "bx_s" -> {
+                    if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FILE_TRANSFER)) {
+                        val ack = JSONObject().apply {
+                            put("t", "bx_ack")
+                            put("id", obj.optString("id"))
+                            put("ok", false)
+                            put("msg", "手机已对该电脑关闭文件快传")
+                        }.toString()
+                        sendEventJsonToPc(ack, targetAddress = fromAddress)
+                        return@launch
+                    }
+                    val id = obj.optString("id")
+                    val name = obj.optString("name", "file.bin")
+                    val size = obj.optLong("size", 0L)
+                    val totalBlocks = obj.optInt("n", 1).coerceAtLeast(1)
+                    if (id.isNotBlank() && size <= FileTransferManager.BLE_INLINE_MAX_BYTES) {
+                        incomingBleInlineSessions[id] = IncomingBleInlineSession(
+                            id = id,
+                            fromAddress = fromAddress,
+                            fileName = name,
+                            totalSize = size,
+                            totalBlocks = totalBlocks
+                        )
+                        ServiceStateHolder.addLog("正在通过 BLE 直传接收电脑小文件: $name ($size B)")
+                        ServiceStateHolder.setTransferState(
+                            TransferUiState(active = true, title = "BLE 接收: $name", detail = "0%", progress = 0, indeterminate = false)
+                        )
+                    }
+                }
+                "bx_d" -> {
+                    val id = obj.optString("id")
+                    val b64 = obj.optString("b")
+                    val sess = incomingBleInlineSessions[id] ?: return@launch
+                    if (b64.isNotEmpty()) {
+                        runCatching {
+                            val bytes = Base64.decode(b64, Base64.DEFAULT)
+                            sess.buffer.write(bytes)
+                        }
+                    }
+                    sess.receivedBlocks++
+                    val pct = ((sess.receivedBlocks * 100) / sess.totalBlocks).coerceIn(0, 100)
+                    ServiceStateHolder.setTransferState(
+                        TransferUiState(active = true, title = "BLE 接收: ${sess.fileName}", detail = "$pct%", progress = pct, indeterminate = false)
+                    )
+                }
+                "bx_e" -> {
+                    val id = obj.optString("id")
+                    val sess = incomingBleInlineSessions.remove(id) ?: return@launch
+                    val bytes = sess.buffer.toByteArray()
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { fileTransferManager.saveBytesToDownloads(sess.fileName, bytes) }
+                    }
+                    ServiceStateHolder.setTransferState(TransferUiState(active = false))
+                    val ok = result.isSuccess
+                    val info = result.getOrElse { it.message ?: "保存失败" }
+                    ServiceStateHolder.addLog(if (ok) "BLE 接收小文件完成: $info" else "BLE 接收小文件失败: $info")
+                    postTransferNotification(
+                        if (ok) "已接收电脑文件 (BLE)" else "接收电脑文件失败",
+                        if (ok) "${sess.fileName} → $info" else "${sess.fileName} ($info)"
+                    )
+                    val ack = JSONObject().apply {
+                        put("t", "bx_ack")
+                        put("id", id)
+                        put("ok", ok)
+                        put("msg", info)
+                    }.toString()
+                    sendEventJsonToPc(ack, targetAddress = fromAddress)
+                }
+                "bx_ack" -> {
+                    val ok = obj.optBoolean("ok", false)
+                    pendingBleInlineAck?.complete(ok)
                 }
                 "xfer_pull_start" -> {
                     if (!DeviceFeaturePrefs.isEnabled(this@BleHotspotService, fromAddress, DeviceFeature.FILE_TRANSFER)) {
@@ -1324,18 +1709,36 @@ class BleHotspotService : Service() {
                         sendEventJsonToPc(rejectAck, targetAddress = fromAddress)
                         return@launch
                     }
+                    val id = obj.optString("id")
                     val ip = obj.optString("ip")
                     val port = obj.optInt("port", 0)
                     val token = obj.optString("token")
                     val name = obj.optString("name", "file.bin")
+                    val allowUpgrade = obj.optBoolean("upgrade", false)
                     if (ip.isNotBlank() && port > 0 && token.isNotBlank()) {
-                        val (ok, info) = fileTransferManager.downloadIncomingFile(ip, port, token, name)
+                        val attempts = if (allowUpgrade) 2 else 6
+                        val (ok, info) = fileTransferManager.downloadIncomingFile(
+                            ip = ip,
+                            port = port,
+                            token = token,
+                            fileName = name,
+                            maxAttempts = attempts
+                        )
+                        if (!ok && allowUpgrade) {
+                            val upgradeReq = JSONObject().apply {
+                                put("t", "xfer_need_p2p")
+                                put("id", id)
+                            }.toString()
+                            sendEventJsonToPc(upgradeReq, targetAddress = fromAddress)
+                            return@launch
+                        }
                         postTransferNotification(
                             if (ok) "已接收电脑文件" else "接收电脑文件失败",
                             if (ok) "$name → $info" else "$name ($info)"
                         )
                         val ack = JSONObject().apply {
                             put("t", "xfer_done")
+                            put("id", id)
                             put("ok", ok)
                             put("msg", info)
                         }.toString()
